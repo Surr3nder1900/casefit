@@ -41,6 +41,39 @@ CASES = {
 }
 
 
+def setup_axonometric(renderer, elevation_deg=30.0, azimuth_deg=45.0, margin=1.25):
+    """把相机摆成一个确定的等轴测视角。
+
+    为什么不直接 ResetCamera：透视投影会把 64.8x64.8 的方壳画成梯形，
+    看图的人第一反应是「尺寸算错了」。这里用平行投影 + 显式角度 +
+    显式 parallel scale，三样都写死，任何机器出图都一样。
+    """
+    import math
+
+    bounds = renderer.ComputeVisiblePropBounds()
+    xmin, xmax, ymin, ymax, zmin, zmax = bounds
+    cx, cy, cz = (xmin + xmax) / 2, (ymin + ymax) / 2, (zmin + zmax) / 2
+    extent = max(xmax - xmin, ymax - ymin, zmax - zmin)
+
+    el = math.radians(elevation_deg)
+    az = math.radians(azimuth_deg)
+    distance = extent * 4.0
+
+    cam = renderer.GetActiveCamera()
+    cam.SetViewUp(0, 0, 1)
+    cam.ParallelProjectionOn()
+    cam.SetFocalPoint(cx, cy, cz)
+    cam.SetPosition(
+        cx + distance * math.cos(el) * math.sin(az),
+        cy - distance * math.cos(el) * math.cos(az),
+        cz + distance * math.sin(el),
+    )
+    cam.SetParallelScale(extent * margin / 2)
+    cam.OrthogonalizeViewUp()
+    cam.SetClippingRange(distance * 0.01, distance * 3)
+    return cam
+
+
 def add_shape(renderer, shape, color, opacity=1.0):
     """把一个 CadQuery 形状（已转 STL）加进渲染器。"""
     import tempfile, os
@@ -102,15 +135,7 @@ def cut_half(params, out_path, size=(1200, 900), auto_fix=False, apertures=False
     win.SetSize(*size)
     win.SetMultiSamples(8)
 
-    ren.ResetCamera()
-    cam = ren.GetActiveCamera()
-    cam.SetViewUp(0, 0, 1)
-
-    cx, cy, cz = cam.GetFocalPoint()
-    dist = cam.GetDistance()
-    cam.SetPosition(cx + dist * 0.55, cy - dist * 0.72, cz + dist * 0.42)
-    cam.OrthogonalizeViewUp()
-    ren.ResetCameraClippingRange()
+    setup_axonometric(ren, elevation_deg=32.0, azimuth_deg=42.0)
     win.Render()
 
     w2i = vtk.vtkWindowToImageFilter()
@@ -145,16 +170,7 @@ def render(params, out_path, size=(1200, 900), show_board=False, auto_fix=False,
     win.SetMultiSamples(8)
 
     # 显式相机：等轴测、Z 轴朝上
-    ren.ResetCamera()
-    cam = ren.GetActiveCamera()
-    cam.SetViewUp(0, 0, 1)
-
-    cx, cy, cz = cam.GetFocalPoint()
-    dist = cam.GetDistance()
-    cam.SetPosition(cx + dist * 0.62, cy - dist * 0.78, cz + dist * 0.62)
-
-    cam.OrthogonalizeViewUp()
-    ren.ResetCameraClippingRange()
+    setup_axonometric(ren)
     win.Render()
 
     w2i = vtk.vtkWindowToImageFilter()
