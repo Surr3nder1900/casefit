@@ -1,0 +1,10 @@
+# CaseFit 开发与测试依赖
+# 安装（运行依赖 + 测试依赖一起）：
+#   python -m pip install -r requirements-dev.txt
+#
+# 加了 -r requirements.txt 是因为「只想跑测试」的人不该去手抄两个文件；
+# 但反过来说，只装 requirements.txt 的人是没有 pytest 的 —— 见 README「干净环境复现」。
+
+-r requirements.txt
+
+pytest>=8.0

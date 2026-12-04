@@ -33,12 +33,21 @@ CaseFit 想做的就是把这个来回砍掉：**板子的参数输入，外壳�
 
 ### 1. 安装依赖
 
+只跑 demo：
+
 ```powershell
 cd D:\gongcheng\casefit
 python -m pip install -r requirements.txt
 ```
 
+要跑测试，加上测试依赖（`requirements-dev.txt` 已经 `-r requirements.txt`，装它一个就够）：
+
+```powershell
+python -m pip install -r requirements-dev.txt
+```
+
 > 首次安装约 1.5GB，会下载 `cadquery-ocp`（OpenCASCADE 绑定）。慢是正常的。
+> 只装 `requirements.txt` 的话环境里**没有 pytest**，第 3 步会报 `No module named pytest`——这不是 bug，是两个文件的分工。
 
 ### 2. 跑最小 Demo
 
@@ -76,6 +85,8 @@ STL   → D:\gongcheng\casefit\out\case.stl  (xx.x KB)
 ```powershell
 python -m pytest -v
 ```
+
+预期 `40 passed`。测试需要 `requirements-dev.txt` 里的 pytest。
 
 ---
 

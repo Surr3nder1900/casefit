@@ -46,6 +46,8 @@ def setup_console() -> None:
 
 
 def main() -> int:
+    setup_console()  # 必须第一个调：后面所有 print 都依赖它
+
     # ---------- 第 1 步：定参数 ----------
     # 只改这里，不要改下面的逻辑。
     # 试试把 heights=[12.0] 改成 heights=[20.0]，看外壳高度怎么变。
