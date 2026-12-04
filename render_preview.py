@@ -29,6 +29,15 @@ CASES = {
         heights=[10.0],
         overhangs=[Overhang(side="+x", depth=3.0, width=9.0, height=3.4)],
     ),
+    # 案例 E 跟 D 相反：USB-C 座**贴齐板边**（depth=0），不产生任何干涉，
+    # 但侧壁是实心的 —— 不开窗，接口就被这层塑料封死了。
+    # 用 --open 渲染，能看见侧壁正中多出一个矩形窗口。
+    "E": dict(
+        pcb_l=60,
+        pcb_w=40,
+        heights=[10.0],
+        overhangs=[Overhang(side="+x", depth=0.0, width=9.0, height=3.4)],
+    ),
 }
 
 
@@ -64,11 +73,11 @@ def add_shape(renderer, shape, color, opacity=1.0):
     return actor
 
 
-def cut_half(params, out_path, size=(1200, 900), auto_fix=False):
+def cut_half(params, out_path, size=(1200, 900), auto_fix=False, apertures=False):
     """剖视图：沿 y=0 切掉前半，露出支撑柱和 PCB 的落位关系。"""
     import cadquery as cq
 
-    case = build_case(params, auto_fix=auto_fix)
+    case = build_case(params, auto_fix=auto_fix, apertures=apertures)
     board = pcb_envelope(params)
 
     # 保留 y >= 0 的那一半（切面朝 -Y，正好对着相机）
@@ -117,8 +126,8 @@ def cut_half(params, out_path, size=(1200, 900), auto_fix=False):
     return out_path
 
 
-def render(params, out_path, size=(1200, 900), show_board=False, auto_fix=False):
-    case = build_case(params, auto_fix=auto_fix)
+def render(params, out_path, size=(1200, 900), show_board=False, auto_fix=False, apertures=False):
+    case = build_case(params, auto_fix=auto_fix, apertures=apertures)
     board = pcb_envelope(params)
 
     ren = vtk.vtkRenderer()
@@ -169,22 +178,25 @@ def main():
 
     # --fix：给探出板框的器件自动开让位槽，用来对比「修之前 / 修之后」
     auto_fix = "--fix" in sys.argv
+    # --open：给贴边的接口开插接窗口（不开的话侧壁把接口封死）
+    apertures = "--open" in sys.argv
 
     params = CaseParams(**CASES[key])
-    suffix = "_fixed" if auto_fix else ""
+    suffix = "_fixed" if auto_fix else ("_open" if apertures else "")
     out = f"out/case_preview{suffix}.png"
     out_cut = f"out/case_cutaway{suffix}.png"
 
-    case = build_case(params, auto_fix=auto_fix)
+    case = build_case(params, auto_fix=auto_fix, apertures=apertures)
     export_case(case, "out/case")                 # 一并刷新 STEP/STL
-    render(params, out, auto_fix=auto_fix)
-    cut_half(params, out_cut, auto_fix=auto_fix)
+    render(params, out, auto_fix=auto_fix, apertures=apertures)
+    cut_half(params, out_cut, auto_fix=auto_fix, apertures=apertures)
 
     print(f"预览图 → {out}")
     print(f"剖视图 → {out_cut}")
     print(f"案例 {key}: 板 {params.pcb_l}x{params.pcb_w} -> "
           f"外壳 {params.outer_l}x{params.outer_w}x{params.body_h} mm"
-          f"{'（已自动开让位槽）' if auto_fix else ''}")
+          f"{'（已自动开让位槽）' if auto_fix else ''}"
+          f"{'（已开插接窗口）' if apertures else ''}")
 
 
 if __name__ == "__main__":

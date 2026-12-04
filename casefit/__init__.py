@@ -12,6 +12,7 @@ from .casegen import (
     build_case,
     case_volume,
     intersection_volume,
+    needs_aperture,
     needs_notch,
     pcb_envelope,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "Overhang",
     "build_case",
     "needs_notch",
+    "needs_aperture",
     "pcb_envelope",
     "case_volume",
     "intersection_volume",

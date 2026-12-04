@@ -21,6 +21,7 @@ from casefit import (
     build_case,
     check_all,
     intersection_volume,
+    needs_aperture,
     needs_notch,
     pcb_envelope,
 )
@@ -290,6 +291,156 @@ def test_overhang_wider_than_board_rejected():
 
     with pytest.raises(ValueError, match="探出器件"):
         build_case(params)
+
+
+# ---------- 插接窗口：不撞墙，但插头得进得来 ----------
+# 让位槽治的是「撞了」，窗口治的是「插不进」。
+# 最容易漏的一类板子：USB-C 座贴齐板边、探出量 0，包络体完全不碰墙，
+# 检查一路绿灯，可侧壁是实心的 —— 成品等于把接口封死。
+# 下面几条就是钉这件事。
+
+def _window_probe(
+    p: CaseParams, side: str, along: float = 0.0, z: float | None = None, size: float = 0.15
+) -> cq.Workplane:
+    """在侧壁的壁厚正中间取一个小立方体探针。
+
+    along 是沿板边方向的偏移（对面那根轴），z 是高度；默认取窗口竖直中点。
+    探针只问一句话：「这个坐标上还有没有料」——比看截图稳。
+    """
+    if side in ("+x", "-x"):
+        d = 1.0 if side == "+x" else -1.0
+        cx, cy = d * (p.inner_l / 2 + p.outer_l / 2) / 2, along
+    else:
+        d = 1.0 if side == "+y" else -1.0
+        cx, cy = along, d * (p.inner_w / 2 + p.outer_w / 2) / 2
+
+    if z is None:
+        z = p.wall + p.standoff_h + 1.7  # 3.4mm 高器件的竖直中点
+
+    return (
+        cq.Workplane("XY")
+        .workplane(offset=z - size / 2)
+        .center(cx, cy)
+        .rect(size, size)
+        .extrude(size)
+    )
+
+
+def flush_usb_c(gap: float = 0.4) -> CaseParams:
+    """贴齐板边的 USB-C：depth=0，不产生任何干涉，但仍然要开窗。"""
+    o = Overhang(side="+x", depth=0.0, width=9.0, height=3.4, center=0.0)
+    return CaseParams(pcb_l=60.0, pcb_w=40.0, gap=gap, heights=[10.0], overhangs=[o])
+
+
+def test_aperture_opens_the_blind_interface():
+    """贴着板边的接口：不开窗时侧壁是实心的，开了窗同一个位置必须通。"""
+    p = flush_usb_c()
+
+    raw, before = build_and_check(p)
+    opened, after = build_and_check(p, apertures=True)
+
+    assert before["passed"], "贴边件本来就不该有干涉，这条测试的前提不对"
+    assert after["passed"]
+    assert after["apertures"] == 1
+
+    # 壁厚正中、窗口中心：没开窗时是整块料（0.6 探针 ≈ 0.72mm³），开完必须是空的
+    probe = _window_probe(p, "+x", size=0.6)
+    assert intersection_volume(raw, probe) > 0.1, "探针没落在实心壁上，基准不成立"
+    assert intersection_volume(opened, probe) <= 1e-6, "开了窗这里还有料，窗口没切穿"
+
+
+def test_aperture_size_is_component_plus_two_tenths():
+    """孔径必须等于器件尺寸 + 0.2mm（单边 0.1），并且只切掉壁厚那层。"""
+    p = flush_usb_c()
+    _, before = build_and_check(p)
+    _, after = build_and_check(p, apertures=True)
+
+    removed = before["solid_volume"] - after["solid_volume"]
+    expect = p.wall * (9.0 + 2 * p.aperture_clear) * (3.4 + 2 * p.aperture_clear)
+    assert abs(removed - expect) <= 1.0, (
+        f"切掉 {removed:.2f} mm³，按 壁厚×孔径×孔高 应为 {expect:.2f} mm³ —— "
+        f"多出来说明切进了内腔，少了说明没切穿"
+    )
+
+
+def test_aperture_edges_within_tenth_mm():
+    """窗口四条边必须落在 ±0.1mm 以内 —— 这是「对位精度」的实测，不是口号。
+
+    做法：拿 0.15mm 的小探针，在理论边界内外各 0.1mm 处各探一次。
+    里面那次必须空、外面那次必须有料，边界就被夹在 ±0.1mm 之间了。
+    """
+    p = flush_usb_c()
+    case, _ = build_and_check(p, apertures=True)
+
+    half_w = 9.0 / 2 + p.aperture_clear  # 沿板边方向的半宽（相对 o.center=0）
+    z_top = p.wall + p.standoff_h + 3.4 + p.aperture_clear
+
+    inside = _window_probe(p, "+x", along=half_w - 0.1)
+    outside = _window_probe(p, "+x", along=half_w + 0.1)
+    assert intersection_volume(case, inside) <= 1e-6, "窗口比标称尺寸小，边往里收了"
+    # 外侧探针整颗埋在壁里 → 交集体积就是探针自身 (0.15³ = 0.003375)，不是 0
+    assert intersection_volume(case, outside) > 0.001, "窗口比标称尺寸大，边往外跑了"
+
+    below_top = _window_probe(p, "+x", z=z_top - 0.1)
+    above_top = _window_probe(p, "+x", z=z_top + 0.1)
+    assert intersection_volume(case, below_top) <= 1e-6, "窗口上沿偏低，会挡住插头上半截"
+    assert intersection_volume(case, above_top) > 0.001, "窗口上沿偏高，切过头了"
+
+
+def test_aperture_skipped_for_colliding_overhang():
+    """撞墙件交给让位槽，不重复开窗 —— 槽已经整段敞开，再来个窗口是白费。"""
+    p = case_d(gap=0.4)
+    o = p.overhangs[0]
+
+    assert needs_notch(p, o)
+    assert not needs_aperture(p, o), "撞墙件不该走开窗分支"
+
+    plain, _ = build_and_check(p)
+    apt_only, _ = build_and_check(p, apertures=True)
+    notch_only, _ = build_and_check(p, auto_fix=True)
+    both, _ = build_and_check(p, auto_fix=True, apertures=True)
+
+    assert abs(apt_only.val().Volume() - plain.val().Volume()) <= 1e-6, (
+        "撞墙件不该被开窗，体积却变了"
+    )
+    assert abs(both.val().Volume() - notch_only.val().Volume()) <= 1e-6, (
+        "撞墙件被重复开窗了，体积对不上"
+    )
+
+
+def test_aperture_skipped_when_not_accessible():
+    """不对外插接的器件（比如纯装饰、堵头）不该在壳上开洞。"""
+    o = Overhang(side="+x", depth=0.0, width=9.0, height=3.4, accessible=False)
+    p = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[10.0], overhangs=[o])
+
+    plain, _ = build_and_check(p)
+    opened, _ = build_and_check(p, apertures=True)
+
+    assert not needs_aperture(p, o)
+    assert abs(plain.val().Volume() - opened.val().Volume()) <= 1e-6, "不该开窗却开了"
+
+
+@pytest.mark.parametrize(
+    "side,opposite",
+    [("+x", "-x"), ("-x", "+x"), ("+y", "-y"), ("-y", "+y")],
+)
+def test_aperture_lands_on_correct_side(side: str, opposite: str):
+    """窗口必须开在器件所在的那一面，别把对面的墙掏个洞。"""
+    o = Overhang(side=side, depth=0.3, width=9.0, height=3.4)
+    p = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[10.0], overhangs=[o])
+
+    raw, _ = build_and_check(p)
+    opened, report = build_and_check(p, apertures=True)
+
+    assert intersection_volume(raw, _window_probe(p, side, size=0.6)) > 0.1
+    assert intersection_volume(opened, _window_probe(p, side, size=0.6)) <= 1e-6, (
+        f"{side} 面没开窗"
+    )
+    assert intersection_volume(opened, _window_probe(p, opposite, size=0.6)) > 0.1, (
+        f"{opposite} 面被误开了窗口"
+    )
+    assert report["passed"]
+    assert report["apertures"] == 1
 
 
 # ---------- 交付质量的三条硬指标（验收表里那几项靠它们自证） ----------

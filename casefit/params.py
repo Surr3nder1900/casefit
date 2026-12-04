@@ -36,13 +36,28 @@ class Overhang:
     center: float = 0.0
     """沿板边方向的位置，相对板中心（mm）。0 表示居中。"""
 
+    accessible: bool = True
+    """这个器件需不需要从外面插接（USB、DC 座、端子、侧按开关 → True）。
+
+    它跟「会不会撞墙」是两件事，必须分开判断：
+
+      · 撞墙（depth > gap）→ 几何冲突，不开槽就干涉，交给让位槽处理；
+      · 要插接（accessible）→ 哪怕没撞墙，侧壁也得有个窗口，否则插头进不来。
+
+    典型例子：USB-C 座贴齐板边、探出量 0（depth=0），包络体完全不碰墙，
+    检查一路绿灯，可侧壁是实心的 —— 壳子做出来等于把接口封死了。
+    这种情况只有 accessible 能救。
+    """
+
     def validate(self) -> None:
         """单独校验一个探出器件。错误信息要说清是哪一个，不然报错看不懂。"""
         if self.side not in ("+x", "-x", "+y", "-y"):
             raise ValueError(f'side 只能是 "+x"/"-x"/"+y"/"-y"，收到 {self.side!r}')
 
-        if self.depth <= 0:
-            raise ValueError(f"探出深度 {self.depth}mm 必须大于 0")
+        # depth = 0 是合法的：器件贴齐板边、没有探出，不产生干涉，
+        # 但仍然可能需要开窗（见 accessible）。负数才是真的填错了。
+        if self.depth < 0:
+            raise ValueError(f"探出深度 {self.depth}mm 不能为负数（0 表示贴齐板边）")
 
         if self.width <= 0:
             raise ValueError(f"器件宽度 {self.width}mm 必须大于 0")
@@ -110,6 +125,14 @@ class CaseParams:
 
     0.4mm 跟装配间隙取同一个数量级：够让连接器顺滑进出，
     又不会把槽开得像被啃过一口。
+    """
+
+    aperture_clear: float = 0.1
+    """开插接窗口时，窗口边到器件轮廓的单边余量（mm）。
+
+    取 0.1 而不是 0.4，是因为窗口是「看着整齐」的成品面：
+    单边 0.1 → 孔径 = 器件尺寸 + 0.2，正是验收表里写的标准。
+    再大会漏灰、会显出加工毛边，再小插头容易卡。
     """
 
     # ---------- 器件高度 ----------
@@ -199,6 +222,9 @@ class CaseParams:
 
         if self.notch_clear < 0:
             raise ValueError(f"让位槽余量 {self.notch_clear}mm 不能为负数")
+
+        if self.aperture_clear < 0:
+            raise ValueError(f"开孔余量 {self.aperture_clear}mm 不能为负数")
 
         # 探出板框的器件：先各自校验，再校验「沿板边方向放不放得下」。
         # 这一条最容易漏：连接器本身没超板框，但宽度 + 偏心把它顶出了板边。

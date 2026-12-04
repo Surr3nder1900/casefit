@@ -14,7 +14,9 @@ import cadquery as cq
 from .params import CaseParams, Overhang
 
 
-def build_case(p: CaseParams, auto_fix: bool = False) -> cq.Workplane:
+def build_case(
+    p: CaseParams, auto_fix: bool = False, apertures: bool = False
+) -> cq.Workplane:
     """按参数生成一个开口朝上的外壳。
 
     造形顺序很重要，按下面几步走：
@@ -22,12 +24,15 @@ def build_case(p: CaseParams, auto_fix: bool = False) -> cq.Workplane:
       2. 给四条竖直棱倒圆角  ← 必须在挖腔之前做，否则会把内腔的边也带上
       3. 挖掉内腔，变成一端开口的盒子
       4. 放四根支撑柱，让板子能「架」在底面上方
-      5. （可选）给探出板框的连接器开让位槽 —— 只有 auto_fix=True 才做
+      5. （可选）给撞进侧壁的连接器开让位槽 —— 只有 auto_fix=True 才做
+      6. （可选）给需要外部插接的器件开窗口 —— 只有 apertures=True 才做
 
-    auto_fix 的意义：默认行为是「检查报错、人来改参数」。
-    打开它之后，凡是真的够到侧壁的探出器件，都在对应边上开一道
-    从顶部敞开的槽，把撞墙的那块壁直接让出来。槽开在打印方向上
-    是敞口的，不需要支撑，也不用二次加工。
+    auto_fix 和 apertures 是**两种不同性质的修复**，别混为一谈：
+
+      auto_fix   治「几何冲突」。器件扎进壁厚里，不开槽就干涉。
+                 开的是**顶部敞开**的槽，打印不用支撑，板子能从上往下扣进来。
+      apertures  治「功能不可达」。器件没撞墙，但插头要伸进来。
+                 开的是**封闭窗口**，四周留墙，尺寸按器件轮廓 + 0.2mm。
 
     为什么圆角必须排在挖腔前面：
     挖完内腔之后，模型上有 8 条以上的竖直边，
@@ -77,7 +82,73 @@ def build_case(p: CaseParams, auto_fix: bool = False) -> cq.Workplane:
             if needs_notch(p, o):
                 case = case.cut(_notch_cutter(p, o, p.notch_clear))
 
+    # --- 6. 开插接窗口：让插头够得着里面那个接口 ---
+    # 同样放在最后：窗口是从已成形的侧壁里挖出来的。
+    # 已经开过让位槽的器件不重复开窗（槽比窗大，开了也是白费一次布尔运算）。
+    if apertures:
+        for o in p.overhangs:
+            if needs_aperture(p, o):
+                case = case.cut(_aperture_cutter(p, o, p.aperture_clear))
+
     return case
+
+
+def needs_aperture(p: CaseParams, o: "Overhang") -> bool:
+    """这个器件要不要在侧壁上开一个插接窗口。
+
+    两个条件同时成立才开：
+
+      · o.accessible  器件确实要从外面插（不然开了个洞只是漏灰）；
+      · 不是撞墙件    撞墙的交给让位槽，那已经是一整段敞口，不需要再来个窗口。
+
+    特别记一下 depth=0 的情况：贴齐板边的 USB-C 座不会产生任何干涉，
+    检查全绿，但侧壁是实心的 —— 不靠这个函数，壳子做出来就是个封死的盲盒。
+    """
+    return o.accessible and not needs_notch(p, o)
+
+
+def _aperture_cutter(p: CaseParams, o: "Overhang", clearance: float) -> cq.Workplane:
+    """造一个「插接窗口」的刀具实体，从侧壁正中穿一个矩形孔。
+
+    跟让位槽的区别全在竖直范围：
+
+      · 让位槽：从器件底面直通到壳顶之上（顶部敞开，板子能扣进来）；
+      · 窗口：  只切「器件那几毫米高」的一段，上下都留墙。
+
+    为什么窗口也留墙：插头是从外面水平插进来的，不需要从上往下让路，
+    所以孔开在正对接口的高度上就够；上下留墙反而更结实、更防尘。
+
+    沿板边方向按 o.center 对中，宽度 = 器件宽 + 2×clearance；
+    竖直方向从板面（略退 clearance）到器件顶（略高 clearance）；
+    壁厚方向从内壁退一点直切到外轮廓之外 1mm，保证两个面都切穿。
+    """
+    # 窗口下沿略低于板面：留一点让位，避免插头外壳刮到板边。
+    z0 = p.wall + p.standoff_h - clearance
+    # 窗口上沿略高于器件顶。comp_clear >= 1.0 已经保证它不会顶到壳顶。
+    z1 = p.wall + p.standoff_h + o.height + clearance
+
+    if o.side in ("+x", "-x"):
+        sign = 1.0 if o.side == "+x" else -1.0
+        a = sign * (p.inner_l / 2 - clearance)
+        b = sign * (p.outer_l / 2 + 1.0)
+        cx, sx = (a + b) / 2, abs(b - a)
+        cy, sy = o.center, o.width + 2 * clearance
+    elif o.side in ("+y", "-y"):
+        sign = 1.0 if o.side == "+y" else -1.0
+        a = sign * (p.inner_w / 2 - clearance)
+        b = sign * (p.outer_w / 2 + 1.0)
+        cy, sy = (a + b) / 2, abs(b - a)
+        cx, sx = o.center, o.width + 2 * clearance
+    else:
+        raise ValueError(f"未知的探出方向 {o.side!r}")
+
+    return (
+        cq.Workplane("XY")
+        .workplane(offset=z0)
+        .center(cx, cy)
+        .rect(sx, sy)
+        .extrude(z1 - z0)
+    )
 
 
 def needs_notch(p: CaseParams, o: "Overhang") -> bool:
@@ -180,7 +251,10 @@ def pcb_envelope(p: CaseParams) -> cq.Workplane:
     )
 
     for o in p.overhangs:
-        env = env.union(_overhang_box(p, o))
+        # depth=0 表示贴齐板边、没有探出：包络体不需要鼓包，
+        # 也不该在这里造一个零厚度的立方体（布尔运算会直接失败）。
+        if o.depth > 1e-9:
+            env = env.union(_overhang_box(p, o))
 
     return env
 
