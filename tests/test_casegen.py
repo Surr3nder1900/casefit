@@ -11,7 +11,14 @@
 
 import pytest
 
-from casefit import CaseParams, build_and_check, build_case, check_all
+from casefit import (
+    CaseParams,
+    Overhang,
+    build_and_check,
+    build_case,
+    check_all,
+    pcb_envelope,
+)
 from casefit.checks import TOL
 
 
@@ -23,6 +30,18 @@ CASES = {
     "B-超薄窄板": CaseParams(pcb_l=40.0, pcb_w=30.0, wall=1.5, heights=[8.0]),
     "C-高器件大板": CaseParams(pcb_l=100.0, pcb_w=60.0, heights=[25.0, 12.0, 5.0]),
 }
+
+
+# ---------- 案例 D：探出板框的连接器（单独一组，因为它先要「失败」） ----------
+# 案例 D 和前三个不一样：它默认状态下**必须被拦下**。
+# 真板子上 USB-C / DC 座 / 接线端子常常有一截身子越过板框，
+# 只按板框算内腔的模具会当场撞上去，而 3D 视图里还未必看得出来。
+USB_C = Overhang(side="+x", depth=3.0, width=9.0, height=3.4, center=0.0)
+
+
+def case_d(gap: float) -> CaseParams:
+    """案例 D 的参数。gap 是唯一变量：默认 0.4 撞，放宽到 3.2 才让开。"""
+    return CaseParams(pcb_l=60.0, pcb_w=40.0, gap=gap, heights=[10.0], overhangs=[USB_C])
 
 
 @pytest.mark.parametrize("name", list(CASES.keys()))
@@ -88,4 +107,84 @@ def test_standoff_inset_too_large_rejected():
     """支撑柱内缩量超过板子一半，四根柱子会叠在一起，必须拦住。"""
     params = CaseParams(pcb_l=10.0, pcb_w=10.0, standoff_inset=6.0)
     with pytest.raises(ValueError, match="支撑柱"):
+        build_case(params)
+
+
+# ---------- 案例 D 的四项断言 ----------
+
+
+def test_case_d_overhang_collides_at_default_gap():
+    """默认 0.4mm 间隙下，探出 3mm 的连接器必须被判为干涉。
+
+    这一条是案例 D 存在的理由：如果它「通过」了，说明包络体根本没算探出部分，
+    整个检查就是在骗自己。
+    """
+    case, report = build_and_check(case_d(gap=0.4))
+
+    assert not report["interference"]["ok"], "探出 3mm 却报零干涉，包络体漏算了"
+    assert not report["passed"], "有干涉却整体 PASS，判定逻辑串了"
+
+    # 重叠体积不是「探出量 × 宽 × 高」，而是被壁厚卡住的：
+    #   探出 3.0 - 间隙 0.4 = 2.6mm 越过内壁，
+    #   但壳壁只有 wall = 2.0mm 厚，所以最多只重叠 2.0mm，
+    #   剩下的 0.6mm 是直接从外壁穿出去了（更难看，但体积只能算到壁厚）。
+    #   → 2.0 × 9.0 × 3.4 = 61.2 mm³
+    params = case_d(gap=0.4)
+    overlap_x = min(3.0 - params.gap, params.wall)
+    expect = overlap_x * 9.0 * 3.4
+    vol = report["interference"]["volume"]
+    assert abs(vol - expect) <= 2.0, f"干涉体积 {vol:.2f} 与几何估算 {expect:.2f} 对不上"
+
+
+def test_case_d_overhang_clears_after_widening_gap():
+    """把单边间隙放宽到 3.2mm（> 探出量 3.0）之后，同一块板必须通过。"""
+    case, report = build_and_check(case_d(gap=3.2))
+
+    assert report["interference"]["ok"], (
+        f"间隙已大于探出量，仍报干涉 {report['interference']['volume']:.4f} mm³"
+    )
+    assert report["passed"]
+    # 外壳长度 = 板长 60 + 两侧间隙 2×3.2 + 两侧壁厚 2×2.0 = 70.4
+    assert abs(report["dimensions"]["got"]["x"] - 70.4) <= TOL
+
+
+@pytest.mark.parametrize(
+    "side,expect_x,expect_y",
+    [
+        ("+x", 63.0, 40.0),
+        ("-x", 63.0, 40.0),
+        ("+y", 60.0, 43.0),
+        ("-y", 60.0, 43.0),
+    ],
+)
+def test_overhang_grows_envelope_on_correct_axis(side: str, expect_x: float, expect_y: float):
+    """探出方向必须长在对的那根轴上。
+
+    ±x 探出只能把包络体在 X 上撑长，±y 只能撑 Y——
+    写反了（把 depth 和 width 搞混）会让检查在错误的方向上放行，
+    而且四个方向的干涉体积一模一样，光看体积数字看不出来。
+    """
+    o = Overhang(side=side, depth=3.0, width=9.0, height=3.4)
+    env = pcb_envelope(CaseParams(heights=[10.0], overhangs=[o]))
+    bb = env.val().BoundingBox()
+
+    assert abs(bb.xlen - expect_x) <= TOL, f"{side} 方向 X 尺寸 {bb.xlen:.2f} != {expect_x}"
+    assert abs(bb.ylen - expect_y) <= TOL, f"{side} 方向 Y 尺寸 {bb.ylen:.2f} != {expect_y}"
+
+
+def test_tall_overhang_raises_body_height():
+    """探出器件如果比板上器件更高，壳子必须跟着长高，不能被它顶穿。"""
+    tall_dc_jack = Overhang(side="+y", depth=2.0, width=10.0, height=18.0)
+    params = CaseParams(heights=[5.0], overhangs=[tall_dc_jack])
+
+    assert params.h_tall == 18.0
+    assert abs(params.body_h - (2.0 + 5.0 + 18.0 + 1.5)) < 1e-9
+
+
+def test_overhang_wider_than_board_rejected():
+    """器件宽度 + 偏心把它顶出了板边，必须在参数层就拦下。"""
+    too_wide = Overhang(side="+x", depth=2.0, width=45.0, height=3.0)
+    params = CaseParams(pcb_l=60.0, pcb_w=40.0, overhangs=[too_wide])
+
+    with pytest.raises(ValueError, match="探出器件"):
         build_case(params)

@@ -13,6 +13,45 @@ from typing import List
 
 
 @dataclass
+class Overhang:
+    """一个「探出板框之外」的器件。
+
+    真板子上太常见了：USB-C、DC 插座、接线端子、侧按开关，经常有一截身子
+    越过板框边缘。如果内腔只按板框 + 间隙去算，壳子会当场撞在它身上——
+    这是「按板框建模」最典型的漏判，肉眼在 3D 视图里还未必看得出来。
+    """
+
+    side: str
+    """探出方向，只能取 "+x" / "-x" / "+y" / "-y"（以板中心为原点）。"""
+
+    depth: float
+    """探出板框多远（mm）。"""
+
+    width: float
+    """沿板边方向的宽度（mm）。"""
+
+    height: float
+    """器件从板面起算的高度（mm）。"""
+
+    center: float = 0.0
+    """沿板边方向的位置，相对板中心（mm）。0 表示居中。"""
+
+    def validate(self) -> None:
+        """单独校验一个探出器件。错误信息要说清是哪一个，不然报错看不懂。"""
+        if self.side not in ("+x", "-x", "+y", "-y"):
+            raise ValueError(f'side 只能是 "+x"/"-x"/"+y"/"-y"，收到 {self.side!r}')
+
+        if self.depth <= 0:
+            raise ValueError(f"探出深度 {self.depth}mm 必须大于 0")
+
+        if self.width <= 0:
+            raise ValueError(f"器件宽度 {self.width}mm 必须大于 0")
+
+        if self.height <= 0:
+            raise ValueError(f"器件高度 {self.height}mm 必须大于 0")
+
+
+@dataclass
 class CaseParams:
     """一个外壳需要的全部参数。
 
@@ -74,6 +113,14 @@ class CaseParams:
     现在先手动给。
     """
 
+    overhangs: List[Overhang] = field(default_factory=list)
+    """探出板框的器件列表（连接器、端子、侧按开关等）。
+
+    空列表表示「所有器件都在板框以内」，此时包络体就是一个长方体。
+    一旦这里有东西，包络体就会在对应边上鼓出一块，干涉检查才拦得住
+    「内腔按板框算、连接器却已经撞墙」这种事故。
+    """
+
     # ---------- 派生尺寸（不用手动填，自动算） ----------
 
     @property
@@ -98,8 +145,14 @@ class CaseParams:
 
     @property
     def h_tall(self) -> float:
-        """板上最高的那个器件的高度。列表为空时返回 0。"""
-        return max(self.heights) if self.heights else 0.0
+        """板上最高的那个器件的高度。
+
+        板上器件和探出板框的器件一起参与比较——探出的那个往往更高
+        （USB-C 座子 3.4mm、DC 座 11mm 都常见），漏算它壳子就矮了。
+        两边都空时返回 0。
+        """
+        hs = list(self.heights) + [o.height for o in self.overhangs]
+        return max(hs) if hs else 0.0
 
     @property
     def body_h(self) -> float:
@@ -136,3 +189,21 @@ class CaseParams:
 
         if self.comp_clear < 1.0:
             raise ValueError(f"顶部间隙 {self.comp_clear}mm 太小，会压坏元件，建议 >= 1.0mm")
+
+        # 探出板框的器件：先各自校验，再校验「沿板边方向放不放得下」。
+        # 这一条最容易漏：连接器本身没超板框，但宽度 + 偏心把它顶出了板边。
+        for idx, o in enumerate(self.overhangs, start=1):
+            try:
+                o.validate()
+            except ValueError as exc:
+                raise ValueError(f"第 {idx} 个探出器件不合法：{exc}") from exc
+
+            # ±x 方向探出 → 跨的是 Y 向板边，可用半长是 pcb_w/2；反之是 pcb_l/2
+            half_edge = (self.pcb_w if o.side in ("+x", "-x") else self.pcb_l) / 2
+            need = abs(o.center) + o.width / 2
+            if need > half_edge + 1e-9:
+                raise ValueError(
+                    f"第 {idx} 个探出器件（{o.side} 方向，宽 {o.width}mm，"
+                    f"中心偏 {o.center}mm）沿板边方向超出板框："
+                    f"可用半长 {half_edge:.2f}mm，实际需要 {need:.2f}mm"
+                )

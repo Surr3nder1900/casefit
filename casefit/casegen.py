@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import cadquery as cq
 
-from .params import CaseParams
+from .params import CaseParams, Overhang
 
 
 def build_case(p: CaseParams) -> cq.Workplane:
@@ -66,18 +66,55 @@ def build_case(p: CaseParams) -> cq.Workplane:
     return case
 
 
+def _overhang_box(p: CaseParams, o: "Overhang") -> cq.Workplane:
+    """把单个探出器件造成立方体，z 从板面往上长。
+
+    注意坐标换算：side="+x" 表示「往 +X 方向探出」，
+    所以这个立方体在 X 上只有 depth 厚，沿 Y 才是 width 宽；
+    side="+y" 正好反过来。搞混了会得到一个躺着的包络体，
+    干涉检查就在错误的方向上放行。
+    """
+    if o.side == "+x":
+        cx, cy, sx, sy = p.pcb_l / 2 + o.depth / 2, o.center, o.depth, o.width
+    elif o.side == "-x":
+        cx, cy, sx, sy = -(p.pcb_l / 2 + o.depth / 2), o.center, o.depth, o.width
+    elif o.side == "+y":
+        cx, cy, sx, sy = o.center, p.pcb_w / 2 + o.depth / 2, o.width, o.depth
+    elif o.side == "-y":
+        cx, cy, sx, sy = o.center, -(p.pcb_w / 2 + o.depth / 2), o.width, o.depth
+    else:
+        # 正常走不到这里（params.validate 已经拦过），留着防止以后改坏
+        raise ValueError(f"未知的探出方向 {o.side!r}")
+
+    return (
+        cq.Workplane("XY")
+        .workplane(offset=p.wall + p.standoff_h)
+        .center(cx, cy)
+        .rect(sx, sy)
+        .extrude(o.height)
+    )
+
+
 def pcb_envelope(p: CaseParams) -> cq.Workplane:
-    """把「板子 + 板上器件」当成一个包络体（长方体）造出来。
+    """把「板子 + 板上器件」当成一个包络体造出来。
 
     这个东西本身不用来打印，只用来做干涉检查：
     如果外壳和它相交，说明有东西会撞上，模型不能交。
+
+    探出板框的器件会在这里鼓出一块——这正是案例 D 要验证的：
+    只按板框建模，USB-C 座子已经插进侧壁里了，检查却还是绿的。
     """
-    return (
+    env = (
         cq.Workplane("XY")
         .workplane(offset=p.wall + p.standoff_h)
         .rect(p.pcb_l, p.pcb_w)
         .extrude(p.h_tall)
     )
+
+    for o in p.overhangs:
+        env = env.union(_overhang_box(p, o))
+
+    return env
 
 
 def case_volume(case: cq.Workplane) -> float:

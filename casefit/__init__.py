@@ -7,7 +7,7 @@
 想看得更细就直接 from casefit.casegen import ... / from casefit.checks import ...
 """
 
-from .params import CaseParams
+from .params import CaseParams, Overhang
 from .casegen import build_case, pcb_envelope, case_volume, intersection_volume
 from .checks import (
     build_and_check,
@@ -22,6 +22,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "CaseParams",
+    "Overhang",
     "build_case",
     "pcb_envelope",
     "case_volume",

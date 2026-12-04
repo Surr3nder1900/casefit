@@ -12,7 +12,7 @@ import sys
 
 import vtk
 
-from casefit import CaseParams
+from casefit import CaseParams, Overhang
 from casefit.casegen import build_case, pcb_envelope
 from casefit.checks import export_case
 
@@ -20,6 +20,14 @@ CASES = {
     "A": dict(pcb_l=60, pcb_w=40, heights=[12.0]),
     "B": dict(pcb_l=40, pcb_w=30, wall=1.5, standoff_h=3.0, heights=[8.0]),
     "C": dict(pcb_l=100, pcb_w=60, heights=[25.0, 12.0, 5.0]),
+    # 案例 D 故意是「会撞」的配置：USB-C 座探出板框 3mm，而单边间隙只有 0.4mm。
+    # 渲染出来能直接看到橙色包络扎进蓝色侧壁里，比任何文字解释都直观。
+    "D": dict(
+        pcb_l=60,
+        pcb_w=40,
+        heights=[10.0],
+        overhangs=[Overhang(side="+x", depth=3.0, width=9.0, height=3.4)],
+    ),
 }
 
 
