@@ -139,8 +139,13 @@ class CaseParams:
     heights: List[float] = field(default_factory=lambda: [12.0])
     """板上所有器件的高度列表，取最大值决定内腔高度。
 
-    TODO（W3 之后）：这个列表将由解析 BOM + 器件包围盒自动填进来，
-    现在先手动给。
+    真实工程可以直接从 `.epro2` 读出来：
+
+        from casefit.eda import read_board, to_case_params
+        params = to_case_params(read_board("主控板.epro2"), default_height_mm=2.0)
+
+    文件里读不到高度的器件会标成未知，`to_case_params` 要求你显式给
+    `overrides` 或 `default_height_mm`，不会替你猜。
     """
 
     overhangs: List[Overhang] = field(default_factory=list)
