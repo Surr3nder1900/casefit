@@ -133,6 +133,18 @@ STL   → out\case.stl   (63.2 KB)
 
 同一轮还发现：只装 `requirements.txt` 的环境里没有 pytest，第 3 步会报 `No module named pytest`。现在拆成 `requirements.txt`（运行）和 `requirements-dev.txt`（含 pytest）两个文件，README 两处都写清楚了。
 
+**复测（commit `fb8f4d0`，2026-12-04）**：这次不是从本机目录 clone，而是先核对远程 HEAD，再从 GitHub 公开地址重新 clone、用另一个全新 venv 重跑：
+
+```
+远程 HEAD (API) : fb8f4d0
+克隆后 HEAD     : fb8f4d0
+git status      : 空
+demo_basic.py   : PASS，64.80 × 44.80 × 20.50，交集体积 0.000000 mm³，体积 13854.8 mm³
+pytest -q       : 40 passed in 4.19s
+```
+
+耗时比上一次的 3.88s 慢 0.3s，属于同一台机器上的正常波动，不是性能退化——这类数字每次跑都会变，只有 `40 passed` 这个计数是稳定的。
+
 ---
 
 ## 目录结构
