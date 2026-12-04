@@ -166,6 +166,24 @@ casefit/
 
 ---
 
+## 预览图
+
+不用打开 CAD 也能先看长什么样：
+
+```bash
+python render_preview.py      # 默认案例 A
+python render_preview.py B    # 换案例
+```
+
+会输出两张图到 `out/`：
+
+- `case_preview.png`：壳体等轴测视图，能看到内腔、圆角和四根支撑柱。
+- `case_cutaway.png`：沿 y=0 的剖视图，露出底板厚度、支撑柱高度、PCB 落位与顶部间隙。
+
+渲染用 VTK 离屏模式（CadQuery 自带依赖，不用装额外东西），也不需要显卡窗口。
+
+---
+
 ## 关于提交记录
 
 赛事明确要求：**从项目启动起的真实连续 Commit/PR 记录，不得临近截止一次性上传。**

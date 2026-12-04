@@ -1,0 +1,176 @@
+"""把生成的壳体渲染成一张预览图（VTK 离屏渲染，不需要显卡窗口）。
+
+用法：
+    python render_preview.py                 # 默认 A 案例，输出 out/case_preview.png
+    python render_preview.py B               # 换案例
+
+注意：VTK 的默认相机朝 -Z 看、屏幕上方是 +Y。这里显式把屏幕上方设成 +Z，
+所以画出来是「壳子平放在桌上、开口朝上」的正常视角，而不是从底下看。
+"""
+
+import sys
+
+import vtk
+
+from casefit import CaseParams
+from casefit.casegen import build_case, pcb_envelope
+from casefit.checks import export_case
+
+CASES = {
+    "A": dict(pcb_l=60, pcb_w=40, heights=[12.0]),
+    "B": dict(pcb_l=40, pcb_w=30, wall=1.5, standoff_h=3.0, heights=[8.0]),
+    "C": dict(pcb_l=100, pcb_w=60, heights=[25.0, 12.0, 5.0]),
+}
+
+
+def add_shape(renderer, shape, color, opacity=1.0):
+    """把一个 CadQuery 形状（已转 STL）加进渲染器。"""
+    import tempfile, os
+
+    tmp = os.path.join(tempfile.gettempdir(), f"_preview_{color[0]:.2f}.stl")
+    from cadquery import exporters
+
+    exporters.export(shape, tmp, tolerance=0.15)
+
+    reader = vtk.vtkSTLReader()
+    reader.SetFileName(tmp)
+    reader.Update()
+
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputConnection(reader.GetOutputPort())
+    mapper.ScalarVisibilityOff()
+
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+
+    prop = actor.GetProperty()
+    prop.SetColor(*color)
+    prop.SetOpacity(opacity)
+    prop.SetSpecular(0.35)
+    prop.SetSpecularPower(28)
+    prop.SetAmbient(0.20)
+    prop.SetDiffuse(0.80)
+
+    renderer.AddActor(actor)
+    return actor
+
+
+def cut_half(params, out_path, size=(1200, 900)):
+    """剖视图：沿 y=0 切掉前半，露出支撑柱和 PCB 的落位关系。"""
+    import cadquery as cq
+
+    case = build_case(params)
+    board = pcb_envelope(params)
+
+    # 保留 y >= 0 的那一半（切面朝 -Y，正好对着相机）
+    half = (
+        cq.Workplane("XY")
+        .box(params.outer_l * 2, params.outer_w, params.body_h * 2)
+        .translate((0, params.outer_w / 2, params.body_h / 2))
+    )
+
+    case_half = case.intersect(half)
+    board_half = board.intersect(half)
+
+    ren = vtk.vtkRenderer()
+    ren.SetBackground(1.0, 1.0, 1.0)
+
+    add_shape(ren, case_half, (0.42, 0.66, 0.88), 1.0)
+    add_shape(ren, board_half, (0.92, 0.52, 0.18), 1.0)   # PCB 包络：橙色实心
+
+    win = vtk.vtkRenderWindow()
+    win.SetOffScreenRendering(1)
+    win.AddRenderer(ren)
+    win.SetSize(*size)
+    win.SetMultiSamples(8)
+
+    ren.ResetCamera()
+    cam = ren.GetActiveCamera()
+    cam.SetViewUp(0, 0, 1)
+
+    cx, cy, cz = cam.GetFocalPoint()
+    dist = cam.GetDistance()
+    cam.SetPosition(cx + dist * 0.55, cy - dist * 0.72, cz + dist * 0.42)
+    cam.OrthogonalizeViewUp()
+    ren.ResetCameraClippingRange()
+    win.Render()
+
+    w2i = vtk.vtkWindowToImageFilter()
+    w2i.SetInput(win)
+    w2i.SetScale(2)
+    w2i.ReadFrontBufferOff()
+    w2i.Update()
+
+    writer = vtk.vtkPNGWriter()
+    writer.SetFileName(out_path)
+    writer.SetInputConnection(w2i.GetOutputPort())
+    writer.Write()
+    return out_path
+
+
+def render(params, out_path, size=(1200, 900), show_board=False):
+    case = build_case(params)
+    board = pcb_envelope(params)
+
+    ren = vtk.vtkRenderer()
+    ren.SetBackground(1.0, 1.0, 1.0)
+    ren.SetUseHiddenLineRemoval(True)
+
+    add_shape(ren, case, (0.42, 0.66, 0.88), 1.0)      # 壳体：蓝色
+    if show_board:
+        add_shape(ren, board, (0.30, 0.75, 0.42), 0.35)  # PCB 包络：半透明绿色
+
+    win = vtk.vtkRenderWindow()
+    win.SetOffScreenRendering(1)
+    win.AddRenderer(ren)
+    win.SetSize(*size)
+    win.SetMultiSamples(8)
+
+    # 显式相机：等轴测、Z 轴朝上
+    ren.ResetCamera()
+    cam = ren.GetActiveCamera()
+    cam.SetViewUp(0, 0, 1)
+
+    cx, cy, cz = cam.GetFocalPoint()
+    dist = cam.GetDistance()
+    cam.SetPosition(cx + dist * 0.62, cy - dist * 0.78, cz + dist * 0.62)
+
+    cam.OrthogonalizeViewUp()
+    ren.ResetCameraClippingRange()
+    win.Render()
+
+    w2i = vtk.vtkWindowToImageFilter()
+    w2i.SetInput(win)
+    w2i.SetScale(2)
+    w2i.ReadFrontBufferOff()
+    w2i.Update()
+
+    writer = vtk.vtkPNGWriter()
+    writer.SetFileName(out_path)
+    writer.SetInputConnection(w2i.GetOutputPort())
+    writer.Write()
+    return out_path
+
+
+def main():
+    key = (sys.argv[1] if len(sys.argv) > 1 else "A").upper()
+    if key not in CASES:
+        raise SystemExit(f"未知案例 {key}，可选：{', '.join(CASES)}")
+
+    params = CaseParams(**CASES[key])
+    out = "out/case_preview.png"
+    out_cut = "out/case_cutaway.png"
+
+    case = build_case(params)
+    export_case(case, "out/case")                 # 一并刷新 STEP/STL
+    render(params, out)
+    cut_half(params, out_cut)
+
+    print(f"预览图 → {out}")
+    print(f"剖视图 → {out_cut}")
+    print(f"案例 {key}: 板 {params.pcb_l}x{params.pcb_w} -> "
+          f"外壳 {params.outer_l}x{params.outer_w}x{params.body_h} mm")
+
+
+if __name__ == "__main__":
+    main()
