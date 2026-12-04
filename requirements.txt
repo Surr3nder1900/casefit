@@ -1,0 +1,7 @@
+# CaseFit 运行依赖
+# 安装：python -m pip install -r requirements.txt
+#
+# 注意 cadquery 会连带装 OpenCASCADE 绑定（cadquery-ocp），
+# 首次安装约 1.5GB，慢是正常的，不是卡死。
+
+cadquery>=2.5

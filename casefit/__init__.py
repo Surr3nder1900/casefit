@@ -1,0 +1,35 @@
+"""CaseFit —— PCB 到外壳的参数化协同生成器。
+
+对外只暴露四样东西，够用就行：
+
+    from casefit import CaseParams, build_case, check_all, export_case
+
+想看得更细就直接 from casefit.casegen import ... / from casefit.checks import ...
+"""
+
+from .params import CaseParams
+from .casegen import build_case, pcb_envelope, case_volume, intersection_volume
+from .checks import (
+    build_and_check,
+    check_all,
+    check_dimensions,
+    check_interference,
+    export_case,
+    format_report,
+)
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "CaseParams",
+    "build_case",
+    "pcb_envelope",
+    "case_volume",
+    "intersection_volume",
+    "build_and_check",
+    "check_all",
+    "check_dimensions",
+    "check_interference",
+    "export_case",
+    "format_report",
+]

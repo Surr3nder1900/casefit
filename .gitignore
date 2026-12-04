@@ -1,0 +1,19 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# ---------- 生成的模型文件 ----------
+# 这些是「结果」，不是「源码」，每次跑都能重新生成，不进仓库。
+out/
+*.step
+*.stl
+
+# ---------- 编辑器 / 系统 ----------
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
