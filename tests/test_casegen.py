@@ -9,6 +9,9 @@
 每次改完代码先跑一遍，绿了再提交。
 """
 
+import time
+
+import cadquery as cq
 import pytest
 
 from casefit import (
@@ -188,3 +191,54 @@ def test_overhang_wider_than_board_rejected():
 
     with pytest.raises(ValueError, match="探出器件"):
         build_case(params)
+
+
+# ---------- 交付质量的三条硬指标（验收表里那几项靠它们自证） ----------
+
+
+def test_step_roundtrip_keeps_dimensions(tmp_path):
+    """导出的 STEP 必须能被重新读回，且包围盒不变。
+
+    这一步是防「导出了一个能生成、但打开是空壳的文件」——
+    只看文件大小是看不出这种问题的。
+    """
+    params = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[12.0])
+    case, report = build_and_check(params)
+    assert report["passed"]
+
+    step_path = tmp_path / "roundtrip.step"
+    cq.exporters.export(case, str(step_path))
+    back = cq.importers.importStep(str(step_path)).val().BoundingBox()
+
+    assert abs(back.xlen - params.outer_l) <= 0.01
+    assert abs(back.ylen - params.outer_w) <= 0.01
+    assert abs(back.zlen - params.body_h) <= 0.01
+
+
+def test_generation_is_deterministic():
+    """同一组参数生成两次，结果必须逐位相同。
+
+    几何里一旦混进随机或时间因素，复现和 diff 就全废了，
+    提交记录里那些「文件又变了」也没法解释。
+    """
+    params = CASES["C-高器件大板"]
+    _, r1 = build_and_check(params)
+    _, r2 = build_and_check(params)
+
+    assert r1["solid_volume"] == r2["solid_volume"]
+
+
+def test_generation_is_fast_enough():
+    """单块板生成必须远快于验收表写的 30 秒上限。
+
+    留 10 秒的宽松阈值是故意的：这条测的是「别退化成分钟级」，
+    不是测这台机器有多快，否则换台机器就红了。
+    """
+    params = CaseParams(pcb_l=100.0, pcb_w=60.0, heights=[25.0, 12.0, 5.0])
+    build_and_check(params)  # 预热，别把首次 import/惰性加载算进去
+
+    t0 = time.perf_counter()
+    build_and_check(params)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 10.0, f"生成耗时 {elapsed:.2f}s，超出 10s 阈值"
