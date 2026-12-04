@@ -90,6 +90,8 @@ casefit/
 │   └── checks.py            # 验收检查 + 导出
 ├── tests/
 │   └── test_casegen.py      # 自动化测试（四个标准案例 + 边界保护）
+├── docs/
+│   └── 设计说明.md          # 架构、关键决策与取舍、失败模式、演进路线
 ├── conftest.py              # 让 pytest 能找到包，别删
 ├── demo_basic.py            # 最小可跑 Demo
 ├── requirements.txt
@@ -97,6 +99,8 @@ casefit/
 ```
 
 **为什么这么拆**：`params.py` 只放尺寸，`casegen.py` 只造形，`checks.py` 只判断对不对。改尺寸不用碰几何代码，改几何不会把尺寸搞乱。
+
+想深入了解「为什么这么设计、放弃了什么」——见 [docs/设计说明.md](docs/设计说明.md)。README 回答「怎么用」，设计说明回答「为什么」。
 
 ---
 
