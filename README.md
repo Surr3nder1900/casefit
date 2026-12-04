@@ -88,6 +88,51 @@ python -m pytest -v
 
 预期 `40 passed`。测试需要 `requirements-dev.txt` 里的 pytest。
 
+### 4. 从零复现（干净环境）
+
+上面三步是在「已经装过东西的机器」上跑的，说服力有限。下面这套是**干净的**：新 clone、新 venv、只装 requirements 文件里写的东西，不碰任何已有环境。
+
+```powershell
+# 1) 新 clone（不带构建产物，不带我本机的缓存）
+git clone https://github.com/Surr3nder1900/casefit.git casefit-clean
+cd casefit-clean
+
+# 2) 全新 venv
+py -3.12 -m venv ..\venv-clean
+..\venv-clean\Scripts\python.exe -m pip install -r requirements-dev.txt
+
+# 3) 跑
+..\venv-clean\Scripts\python.exe demo_basic.py
+..\venv-clean\Scripts\python.exe -m pytest -q
+```
+
+本机实测记录（commit `e24994a`，2026-12-04）：
+
+```
+=== pip 里装的版本 ===
+python 3.12.10
+cadquery 2.8.0
+pytest 9.2.0
+
+=== python demo_basic.py ===
+板子尺寸   : 60.0 × 40.0 mm
+外壳外径   : 64.80 × 44.80 mm
+外壳总高   : 20.50 mm
+干涉检查：通过（交集体积 0.000000 mm³）
+实体体积：13854.8 mm³
+总判定：PASS
+STEP  → out\case.step  (60.0 KB)
+STL   → out\case.stl   (63.2 KB)
+=== exit: 0 ===
+
+=== python -m pytest -q ===
+40 passed in 3.88s
+```
+
+**这套流程第一次跑是失败的，而且抓到一个真 bug**：`demo_basic.py` 里定义了 `setup_console()` 却从来没调用，所以干净环境下第一个 `print` 撞上 `mm³` 的 `³`，直接 `UnicodeEncodeError: 'gbk' codec can't encode character '\xb3'` 崩掉。我本机上之所以一直没发现，是因为那个终端早被手动切成了 UTF-8——**这就是「干净环境」唯一的价值：它不继承你偷偷做的修复**。
+
+同一轮还发现：只装 `requirements.txt` 的环境里没有 pytest，第 3 步会报 `No module named pytest`。现在拆成 `requirements.txt`（运行）和 `requirements-dev.txt`（含 pytest）两个文件，README 两处都写清楚了。
+
 ---
 
 ## 目录结构
@@ -105,7 +150,8 @@ casefit/
 │   └── 设计说明.md          # 架构、关键决策与取舍、失败模式、演进路线
 ├── conftest.py              # 让 pytest 能找到包，别删
 ├── demo_basic.py            # 最小可跑 Demo
-├── requirements.txt
+├── requirements.txt          # 运行依赖（cadquery）
+├── requirements-dev.txt      # 测试依赖（含 -r requirements.txt，多一个 pytest）
 └── out/                     # 生成的模型文件（不进版本库）
 ```
 
@@ -122,14 +168,16 @@ casefit/
 自己这台机器上自证，三步：
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 python demo_basic.py     # 演示款跑通，打印 PASS
 python -m pytest -v      # 40 项，全绿才算数
 ```
 
+（只装 `requirements.txt` 也能跑 demo，但没有 pytest。）
+
 状态图例：✅ 已达成（后面必须跟实测数字）· 🟡 部分达成 · ⬜ 未达成（必须写清「拿什么验」）
 
-### A. 已达成（14 项，全部可当场复现）
+### A. 已达成（15 项，全部可当场复现）
 
 | # | 验收项 | 通过标准 | 复现方式 | 实测值 |
 |---|--------|----------|----------|--------|
@@ -147,17 +195,17 @@ python -m pytest -v      # 40 项，全绿才算数
 | 12 | 案例 D：自动开让位槽后必须通过 | `auto_fix=True` 后交集体积 = 0，外形尺寸不变 | `pytest -k auto_fix` | 61.20 → 0.000000 mm³，切掉 233.24 mm³ 且只切侧壁 |
 | 13 | 全量测试通过 | 0 failed | `python -m pytest -q` | 40 passed in 3.72s |
 | 14 | 贴边接口必须开得出插接窗口 | 窗口 = 器件 + 0.2mm，四边位置误差 ≤ 0.1mm，外形尺寸不变 | `pytest -k aperture` | 9.2 × 3.6mm，切掉 66.240 mm³，刀具中心偏差 0.000000mm |
+| 15 | 干净环境可复现 | 全新 venv + 全新 clone，只装 requirements 文件，demo 与测试全绿 | 见下节「干净环境复现」，有完整日志 | 40 passed in 3.88s，demo PASS |
 
 补一条不在测试里、但每次演示都跑的：`python demo_basic.py` 输出外壳 64.80 × 44.80 × 20.50mm、实体体积 13854.8 mm³、STEP 60.0KB / STL 63.2KB、总判定 PASS。
 
-### B. 未达成（2 项，写清验收方式，不接受「快了」）
+### B. 未达成（1 项，写清验收方式，不接受「快了」）
 
 | # | 验收项 | 通过标准 | 拿什么验 | 计划 |
 |---|--------|----------|----------|------|
-| 15 | 从 `.eprj3` 自动读板框与器件高度 | 板框偏差 ≤ 0.05mm，器件高度与 BOM 逐一比对无遗漏 | 拿一块真实工程跑，输出与手动量尺逐项对表 | W3 |
-| 16 | 干净环境可复现 | 全新 venv 里 `pip install -r requirements.txt` 后 `pytest` 全绿 | 新建 venv 从零跑一遍 | W9 |
+| 16 | 从 `.eprj3` 自动读板框与器件高度 | 板框偏差 ≤ 0.05mm，器件高度与 BOM 逐一比对无遗漏 | 拿一块真实工程跑，输出与手动量尺逐项对表 | W3 |
 
-第 15 项现在做不了，不是因为难，是因为**手里还没有真实工程文件**——拿假数据「验通过」等于自己骗自己。
+第 16 项现在做不了，不是因为难，是因为**手里还没有真实工程文件**——拿假数据「验通过」等于自己骗自己。
 
 ---
 
