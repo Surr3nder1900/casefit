@@ -102,6 +102,14 @@ class CaseParams:
     留出来是为了给板子背面的贴片器件、焊点、走线让位。
     """
 
+    board_thickness: float = 1.6
+    """板子本身的厚度（mm），1.6 是嘉立创最常见的板材。
+
+    它只有一个作用：预览图上那块板画多厚。**不参与壳体尺寸计算**——
+    壳体高度是按「支撑柱顶面」起算的，板子厚一点薄一点不影响内腔。
+    真实工程可以直接从 `.epro2` 的叠层读出来（主控板实测 1.600）。
+    """
+
     standoff_r: float = 2.5
     """支撑柱半径。M3 螺钉配 2.5mm 半径（外径 5mm）是常规做法。"""
 
@@ -230,6 +238,9 @@ class CaseParams:
 
         if self.aperture_clear < 0:
             raise ValueError(f"开孔余量 {self.aperture_clear}mm 不能为负数")
+
+        if self.board_thickness <= 0:
+            raise ValueError(f"板厚 {self.board_thickness}mm 必须大于 0")
 
         # 探出板框的器件：先各自校验，再校验「沿板边方向放不放得下」。
         # 这一条最容易漏：连接器本身没超板框，但宽度 + 偏心把它顶出了板边。

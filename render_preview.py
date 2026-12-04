@@ -14,7 +14,7 @@ import sys
 import vtk
 
 from casefit import CaseParams, Overhang
-from casefit.casegen import build_case, pcb_envelope
+from casefit.casegen import build_case, pcb_envelope, pcb_plate
 from casefit.checks import export_case
 
 CASES = {
@@ -106,12 +106,14 @@ def add_shape(renderer, shape, color, opacity=1.0):
     return actor
 
 
-def cut_half(params, out_path, size=(1200, 900), auto_fix=False, apertures=False):
+def cut_half(params, out_path, size=(1200, 900), auto_fix=False, apertures=False,
+             show_board=False):
     """剖视图：沿 y=0 切掉前半，露出支撑柱和 PCB 的落位关系。"""
     import cadquery as cq
 
     case = build_case(params, auto_fix=auto_fix, apertures=apertures)
     board = pcb_envelope(params)
+    plate = pcb_plate(params)
 
     # 保留 y >= 0 的那一半（切面朝 -Y，正好对着相机）
     half = (
@@ -122,12 +124,17 @@ def cut_half(params, out_path, size=(1200, 900), auto_fix=False, apertures=False
 
     case_half = case.intersect(half)
     board_half = board.intersect(half)
+    plate_half = plate.intersect(half)
 
     ren = vtk.vtkRenderer()
     ren.SetBackground(1.0, 1.0, 1.0)
 
     add_shape(ren, case_half, (0.42, 0.66, 0.88), 1.0)
-    add_shape(ren, board_half, (0.92, 0.52, 0.18), 1.0)   # PCB 包络：橙色实心
+    if show_board:
+        add_shape(ren, board_half, (0.92, 0.52, 0.18), 0.18)   # 器件包络：淡橙
+        add_shape(ren, plate_half, (0.20, 0.62, 0.34), 0.85)   # 板子本体：绿
+    else:
+        add_shape(ren, board_half, (0.92, 0.52, 0.18), 1.0)    # PCB 包络：橙色实心
 
     win = vtk.vtkRenderWindow()
     win.SetOffScreenRendering(1)
@@ -161,7 +168,10 @@ def render(params, out_path, size=(1200, 900), show_board=False, auto_fix=False,
 
     add_shape(ren, case, (0.42, 0.66, 0.88), 1.0)      # 壳体：蓝色
     if show_board:
-        add_shape(ren, board, (0.30, 0.75, 0.42), 0.35)  # PCB 包络：半透明绿色
+        # 板子本体画成 1.6mm 薄片：能看见它落在四根柱子上。
+        # 器件包络给一点点透明度垫在后面，表示「这块高度被器件占了」。
+        add_shape(ren, pcb_envelope(params), (0.92, 0.52, 0.18), 0.10)
+        add_shape(ren, pcb_plate(params), (0.20, 0.62, 0.34), 0.90)
 
     win = vtk.vtkRenderWindow()
     win.SetOffScreenRendering(1)
@@ -196,23 +206,28 @@ def main():
     auto_fix = "--fix" in sys.argv
     # --open：给贴边的接口开插接窗口（不开的话侧壁把接口封死）
     apertures = "--open" in sys.argv
+    # --board：把真实板子（1.6mm 薄片）画进去，看它是不是真落在四根柱子上
+    show_board = "--board" in sys.argv
 
     params = CaseParams(**CASES[key])
     suffix = "_fixed" if auto_fix else ("_open" if apertures else "")
+    if show_board:
+        suffix += "_board"
     out = f"out/case_preview{suffix}.png"
     out_cut = f"out/case_cutaway{suffix}.png"
 
     case = build_case(params, auto_fix=auto_fix, apertures=apertures)
     export_case(case, "out/case")                 # 一并刷新 STEP/STL
-    render(params, out, auto_fix=auto_fix, apertures=apertures)
-    cut_half(params, out_cut, auto_fix=auto_fix, apertures=apertures)
+    render(params, out, show_board=show_board, auto_fix=auto_fix, apertures=apertures)
+    cut_half(params, out_cut, show_board=show_board, auto_fix=auto_fix, apertures=apertures)
 
     print(f"预览图 → {out}")
     print(f"剖视图 → {out_cut}")
     print(f"案例 {key}: 板 {params.pcb_l}x{params.pcb_w} -> "
           f"外壳 {params.outer_l}x{params.outer_w}x{params.body_h} mm"
           f"{'（已自动开让位槽）' if auto_fix else ''}"
-          f"{'（已开插接窗口）' if apertures else ''}")
+          f"{'（已开插接窗口）' if apertures else ''}"
+          f"{'（已画出板子）' if show_board else ''}")
 
 
 if __name__ == "__main__":

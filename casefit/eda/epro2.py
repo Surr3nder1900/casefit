@@ -615,6 +615,9 @@ def to_case_params(
         comp_clear=comp_clear,
         heights=heights,
         overhangs=list(overhangs),
+        # 板厚直接取叠层实测值（读不到才退回 1.6）；
+        # 它只影响预览图上那块板画多厚，不参与壳体尺寸。
+        board_thickness=board.thickness_mm or 1.6,
     )
     params.validate()
     return params

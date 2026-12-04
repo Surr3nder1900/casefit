@@ -24,6 +24,7 @@ from casefit import (
     needs_aperture,
     needs_notch,
     pcb_envelope,
+    pcb_plate,
 )
 from casefit.checks import TOL
 
@@ -492,3 +493,43 @@ def test_generation_is_fast_enough():
     elapsed = time.perf_counter() - t0
 
     assert elapsed < 10.0, f"生成耗时 {elapsed:.2f}s，超出 10s 阈值"
+
+
+# ---------- 板子本体（预览用，不参与尺寸计算） ----------
+
+
+def test_board_plate_is_a_thin_slab_on_the_standoffs():
+    """板子本体必须是「薄片」，且底面正好坐在支撑柱顶面。
+
+    这条防的是把 `pcb_envelope` 当成板子用——包络体直接顶到最高器件，
+    画出来是一块方砖，看预览的人会以为板子有 12mm 厚。
+    """
+    params = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[12.0], board_thickness=1.6)
+    bb = pcb_plate(params).val().BoundingBox()
+
+    assert abs(bb.xlen - params.pcb_l) <= 0.01
+    assert abs(bb.ylen - params.pcb_w) <= 0.01
+    assert abs(bb.zlen - params.board_thickness) <= 0.01
+
+    # 底面 = 底板厚 + 柱高；顶面再往上一个板厚
+    assert abs(bb.zmin - (params.wall + params.standoff_h)) <= 0.01
+    assert abs(bb.zmax - (params.wall + params.standoff_h + params.board_thickness)) <= 0.01
+
+
+def test_board_plate_does_not_touch_the_case():
+    """板子落在内腔里，必须与壳体零干涉。
+
+    板子尺寸是 pcb_l × pcb_w，内腔两侧各留了一个 gap，
+    所以正常情况下这块板四周都不碰墙——碰了说明 gap 没生效或尺寸算错。
+    """
+    params = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[12.0])
+    case = build_case(params)
+
+    assert intersection_volume(case, pcb_plate(params)) <= 1e-6
+
+
+def test_board_thickness_must_be_positive():
+    """板厚 <= 0 属于填错，必须当场拦下，别让它导出一个零厚度片体。"""
+    params = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[12.0], board_thickness=0.0)
+    with pytest.raises(ValueError, match="板厚"):
+        params.validate()

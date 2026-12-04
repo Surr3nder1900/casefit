@@ -325,6 +325,55 @@ def test_to_case_params_uses_default_for_unknown(tmp_path):
     assert params.h_tall == pytest.approx(1.0)
 
 
+def test_to_case_params_carries_measured_board_thickness(tmp_path):
+    """板厚要从叠层实测值带进 CaseParams，而不是永远停在默认 1.6。
+
+    fixture 叠层加起来是 59.449 + 1.379 + 1.378 mil ≈ 1.58mm，跟默认值只差
+    0.02mm —— 正因为差别小，写死 1.6 也看不出来，所以才要单独断言。
+    """
+    text = build_epru(
+        components=(
+            {
+                "designator": "R1",
+                "x": 400.0,
+                "y": -400.0,
+                "device": {"uuid": "dev-r1", "attrs": {}},
+                "footprint": {"uuid": "fp-r1", "title": "R0805"},
+            },
+        )
+    )
+    board = read_board(write_epru(tmp_path, text))
+    params = to_case_params(board, default_height_mm=1.0)
+
+    assert board.thickness_mm is not None
+    assert params.board_thickness == pytest.approx(board.thickness_mm)
+
+
+def test_to_case_params_falls_back_to_1_6mm_without_stackup(tmp_path):
+    """文件里没有叠层信息时退回 1.6mm，而不是崩掉或给 0。
+
+    板厚只影响预览图上那块板画多厚，缺失不该阻断整个生成流程。
+    但退回 0 会让薄片变成零厚度面片，所以必须有个合理默认值。
+    """
+    text = build_epru(
+        thicknesses=(),
+        components=(
+            {
+                "designator": "R1",
+                "x": 400.0,
+                "y": -400.0,
+                "device": {"uuid": "dev-r1", "attrs": {}},
+                "footprint": {"uuid": "fp-r1", "title": "R0805"},
+            },
+        ),
+    )
+    board = read_board(write_epru(tmp_path, text))
+    params = to_case_params(board, default_height_mm=1.0)
+
+    assert board.thickness_mm is None
+    assert params.board_thickness == pytest.approx(1.6)
+
+
 def test_to_case_params_accepts_per_designator_override(tmp_path):
     text = build_epru(
         components=(

@@ -86,7 +86,7 @@ STL   → D:\gongcheng\casefit\out\case.stl  (xx.x KB)
 python -m pytest -v
 ```
 
-预期 `59 passed`。测试需要 `requirements-dev.txt` 里的 pytest。
+预期 `64 passed`。测试需要 `requirements-dev.txt` 里的 pytest。
 
 ### 4. 从零复现（干净环境）
 
@@ -266,9 +266,9 @@ python -m pytest -v      # 40 项，全绿才算数
 | 10 | 同参数生成可复现 | 两次体积逐位相同 | `pytest -k deterministic` | 34581.569 mm³ 两次一致 |
 | 11 | 单块板生成 < 30 秒 | 同时留 10s 回归红线防退化 | `pytest -k fast_enough` | 0.03 ~ 0.04s |
 | 12 | 案例 D：自动开让位槽后必须通过 | `auto_fix=True` 后交集体积 = 0，外形尺寸不变 | `pytest -k auto_fix` | 61.20 → 0.000000 mm³，切掉 233.24 mm³ 且只切侧壁 |
-| 13 | 全量测试通过 | 0 failed | `python -m pytest -q` | 59 passed in 4.46s |
+| 13 | 全量测试通过 | 0 failed | `python -m pytest -q` | 64 passed in 4.26s |
 | 14 | 贴边接口必须开得出插接窗口 | 窗口 = 器件 + 0.2mm，四边位置误差 ≤ 0.1mm，外形尺寸不变 | `pytest -k aperture` | 9.2 × 3.6mm，切掉 66.240 mm³，刀具中心偏差 0.000000mm |
-| 15 | 干净环境可复现 | 全新 venv + 全新 clone，只装 requirements 文件，demo 与测试全绿 | 见下节「干净环境复现」，有完整日志 | demo PASS；当时记录 40 passed，现全量 59 passed |
+| 15 | 干净环境可复现 | 全新 venv + 全新 clone，只装 requirements 文件，demo 与测试全绿 | 见下节「干净环境复现」，有完整日志 | demo PASS；当时记录 40 passed，现全量 64 passed |
 | 16 | 从 `.epro2` 自动读板框与器件高度 | 板框偏差 ≤ 0.05mm；器件高度与文件里的 DEVICE 属性逐一比对无遗漏；y 轴朝向自动判定 | `pytest -k real_project`（有真实工程时跑） | 60.00 × 60.00mm、板厚 1.600mm、12 个器件、6 个高度未知被如实标出 |
 
 补一条不在测试里、但每次演示都跑的：`python demo_basic.py` 输出外壳 64.80 × 44.80 × 20.50mm、实体体积 13854.8 mm³、STEP 60.0KB / STL 63.2KB、总判定 PASS。
@@ -376,6 +376,7 @@ print(report["passed"], report["apertures"])          # True 1
 | `gap` | 0.4 | 板边到内壁的单边间隙 | 低于 0.2mm 塞不进去，高于 0.8mm 会晃 |
 | `standoff_h` | 5.0 | 板子离壳底高度 | 给背面贴片器件让位用 |
 | `standoff_r` | 2.5 | 支撑柱半径 | M3 螺钉常规值 |
+| `board_thickness` | 1.6 | 板子本身多厚 | **只影响预览图**，不参与壳体尺寸；`.epro2` 能读出叠层时自动采用实测值 |
 | `standoff_inset` | 3.0 | 支撑柱中心到板边距离 | **要和板子安装孔位置对齐**，否则柱子顶在器件上 |
 | `comp_clear` | 1.5 | 器件顶到上盖的间隙 | 低于 1.0mm 打印翘曲会压坏元件，被代码拦截 |
 | `fillet_r` | 3.0 | 竖直棱圆角 | 0 表示不圆角 |
@@ -417,12 +418,23 @@ python render_preview.py      # 默认案例 A
 python render_preview.py B    # 换案例
 python render_preview.py D    # 看连接器撞墙：橙色包络直接扎穿蓝色侧壁
 python render_preview.py D --fix   # 同一块板自动开让位槽后长什么样
+python render_preview.py A --board # 把真实板子（1.6mm 薄片）画进内腔
 ```
 
 会输出两张图到 `out/`（带 `--fix` 时文件名加 `_fixed` 后缀，方便左右对比）：
 
 - `case_preview.png`：壳体等轴测视图，能看到内腔、圆角和四根支撑柱。
 - `case_cutaway.png`：沿 y=0 的剖视图，露出底板厚度、支撑柱高度、PCB 落位与顶部间隙。
+
+加 `--board` 时，除了壳体还会画一块**真实板厚的板子**（绿色薄片），用来确认
+「板子确实落在四根柱子上、四周还有一圈装配间隙」。它跟橙色那块**不是**一个东西：
+
+| 图元 | 是什么 | 尺寸 |
+|---|---|---|
+| 橙色实心块 | 器件包络体（板 + 器件的最大轮廓），只用来判干涉 | 高度顶到最高器件 |
+| 绿色薄片 | 板子本体，`--board` 时出现 | 板厚，默认 1.6mm，可从 `.epro2` 叠层读 |
+
+别把橙色块当成板子——它看起来像一块方砖，那是包络体，不是板。
 
 渲染用 VTK 离屏模式（CadQuery 自带依赖，不用装额外东西），也不需要显卡窗口。
 

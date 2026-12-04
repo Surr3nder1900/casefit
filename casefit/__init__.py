@@ -15,6 +15,7 @@ from .casegen import (
     needs_aperture,
     needs_notch,
     pcb_envelope,
+    pcb_plate,
 )
 from .checks import (
     build_and_check,
@@ -34,6 +35,7 @@ __all__ = [
     "needs_notch",
     "needs_aperture",
     "pcb_envelope",
+    "pcb_plate",
     "case_volume",
     "intersection_volume",
     "build_and_check",

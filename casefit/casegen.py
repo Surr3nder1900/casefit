@@ -259,6 +259,27 @@ def pcb_envelope(p: CaseParams) -> cq.Workplane:
     return env
 
 
+def pcb_plate(p: CaseParams) -> cq.Workplane:
+    """造一块「板子本体」——只有板厚，不含器件。
+
+    它跟 `pcb_envelope()` 是两个东西，别混：
+
+      · `pcb_envelope()` = 板 + 器件的最外轮廓，用来判干涉（形状是实心的，
+        高度直接顶到最高器件，画出来像一块大方砖）；
+      · `pcb_plate()`    = 真实电路板，1.6mm 薄片，用来在预览图里
+        「看见板子确实落在这四根柱子上」。
+
+    板子底面坐在支撑柱顶面（z = wall + standoff_h），所以中心抬半个板厚。
+    尺寸用 pcb_l × pcb_w，不是内腔尺寸——内腔两侧各留了 gap，板子本来就小一圈。
+    """
+    z_center = p.wall + p.standoff_h + p.board_thickness / 2.0
+    return (
+        cq.Workplane("XY")
+        .box(p.pcb_l, p.pcb_w, p.board_thickness)
+        .translate((0, 0, z_center))
+    )
+
+
 def case_volume(case: cq.Workplane) -> float:
     """取实体体积（mm³）。空模型返回 0 而不是抛异常。"""
     try:
