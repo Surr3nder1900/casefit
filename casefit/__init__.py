@@ -8,7 +8,13 @@
 """
 
 from .params import CaseParams, Overhang
-from .casegen import build_case, pcb_envelope, case_volume, intersection_volume
+from .casegen import (
+    build_case,
+    case_volume,
+    intersection_volume,
+    needs_notch,
+    pcb_envelope,
+)
 from .checks import (
     build_and_check,
     check_all,
@@ -24,6 +30,7 @@ __all__ = [
     "CaseParams",
     "Overhang",
     "build_case",
+    "needs_notch",
     "pcb_envelope",
     "case_volume",
     "intersection_volume",

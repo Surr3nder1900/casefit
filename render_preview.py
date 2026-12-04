@@ -3,6 +3,7 @@
 用法：
     python render_preview.py                 # 默认 A 案例，输出 out/case_preview.png
     python render_preview.py B               # 换案例
+    python render_preview.py D --fix         # 案例 D 自动开让位槽，输出 *_fixed.png
 
 注意：VTK 的默认相机朝 -Z 看、屏幕上方是 +Y。这里显式把屏幕上方设成 +Z，
 所以画出来是「壳子平放在桌上、开口朝上」的正常视角，而不是从底下看。
@@ -63,11 +64,11 @@ def add_shape(renderer, shape, color, opacity=1.0):
     return actor
 
 
-def cut_half(params, out_path, size=(1200, 900)):
+def cut_half(params, out_path, size=(1200, 900), auto_fix=False):
     """剖视图：沿 y=0 切掉前半，露出支撑柱和 PCB 的落位关系。"""
     import cadquery as cq
 
-    case = build_case(params)
+    case = build_case(params, auto_fix=auto_fix)
     board = pcb_envelope(params)
 
     # 保留 y >= 0 的那一半（切面朝 -Y，正好对着相机）
@@ -116,8 +117,8 @@ def cut_half(params, out_path, size=(1200, 900)):
     return out_path
 
 
-def render(params, out_path, size=(1200, 900), show_board=False):
-    case = build_case(params)
+def render(params, out_path, size=(1200, 900), show_board=False, auto_fix=False):
+    case = build_case(params, auto_fix=auto_fix)
     board = pcb_envelope(params)
 
     ren = vtk.vtkRenderer()
@@ -161,23 +162,29 @@ def render(params, out_path, size=(1200, 900), show_board=False):
 
 
 def main():
-    key = (sys.argv[1] if len(sys.argv) > 1 else "A").upper()
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    key = (args[0] if args else "A").upper()
     if key not in CASES:
         raise SystemExit(f"未知案例 {key}，可选：{', '.join(CASES)}")
 
-    params = CaseParams(**CASES[key])
-    out = "out/case_preview.png"
-    out_cut = "out/case_cutaway.png"
+    # --fix：给探出板框的器件自动开让位槽，用来对比「修之前 / 修之后」
+    auto_fix = "--fix" in sys.argv
 
-    case = build_case(params)
+    params = CaseParams(**CASES[key])
+    suffix = "_fixed" if auto_fix else ""
+    out = f"out/case_preview{suffix}.png"
+    out_cut = f"out/case_cutaway{suffix}.png"
+
+    case = build_case(params, auto_fix=auto_fix)
     export_case(case, "out/case")                 # 一并刷新 STEP/STL
-    render(params, out)
-    cut_half(params, out_cut)
+    render(params, out, auto_fix=auto_fix)
+    cut_half(params, out_cut, auto_fix=auto_fix)
 
     print(f"预览图 → {out}")
     print(f"剖视图 → {out_cut}")
     print(f"案例 {key}: 板 {params.pcb_l}x{params.pcb_w} -> "
-          f"外壳 {params.outer_l}x{params.outer_w}x{params.body_h} mm")
+          f"外壳 {params.outer_l}x{params.outer_w}x{params.body_h} mm"
+          f"{'（已自动开让位槽）' if auto_fix else ''}")
 
 
 if __name__ == "__main__":

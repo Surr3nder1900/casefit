@@ -105,6 +105,13 @@ class CaseParams:
     fillet_r: float = 3.0
     """外壳四条竖直棱的圆角半径。0 表示不圆角。"""
 
+    notch_clear: float = 0.4
+    """自动修复开让位槽时，槽边到器件轮廓的单边余量（mm）。
+
+    0.4mm 跟装配间隙取同一个数量级：够让连接器顺滑进出，
+    又不会把槽开得像被啃过一口。
+    """
+
     # ---------- 器件高度 ----------
     heights: List[float] = field(default_factory=lambda: [12.0])
     """板上所有器件的高度列表，取最大值决定内腔高度。
@@ -189,6 +196,9 @@ class CaseParams:
 
         if self.comp_clear < 1.0:
             raise ValueError(f"顶部间隙 {self.comp_clear}mm 太小，会压坏元件，建议 >= 1.0mm")
+
+        if self.notch_clear < 0:
+            raise ValueError(f"让位槽余量 {self.notch_clear}mm 不能为负数")
 
         # 探出板框的器件：先各自校验，再校验「沿板边方向放不放得下」。
         # 这一条最容易漏：连接器本身没超板框，但宽度 + 偏心把它顶出了板边。

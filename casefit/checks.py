@@ -15,7 +15,7 @@ from typing import Dict, Tuple
 
 import cadquery as cq
 
-from .casegen import build_case, case_volume, intersection_volume, pcb_envelope
+from .casegen import build_case, case_volume, intersection_volume, needs_notch, pcb_envelope
 from .params import CaseParams
 
 # 尺寸比较时允许的误差（mm）。
@@ -78,14 +78,28 @@ def format_report(report: Dict[str, object]) -> str:
         f"（交集体积 {inter['volume']:.6f} mm³）"
     )
     lines.append(f"实体体积：{report['solid_volume']:.1f} mm³")
+    if report.get("notches"):
+        lines.append(f"自动修复：已开 {report['notches']} 道让位槽")
+    elif report.get("auto_fix"):
+        lines.append("自动修复：已开启，但没有器件需要让位")
     lines.append(f"总判定：{'PASS' if report['passed'] else 'FAIL'}")
     return "\n".join(lines)
 
 
-def build_and_check(p: CaseParams) -> Tuple[cq.Workplane, Dict[str, object]]:
-    """造壳 + 检查，一步到位。demo 和测试都走这个入口。"""
-    case = build_case(p)
-    return case, check_all(p, case)
+def build_and_check(p: CaseParams, auto_fix: bool = False) -> Tuple[cq.Workplane, Dict[str, object]]:
+    """造壳 + 检查，一步到位。demo 和测试都走这个入口。
+
+    auto_fix=True 时，会给够到侧壁的探出器件自动开让位槽（见 casegen.build_case）。
+    报告里多两项，方便一眼看出「这次是修过的还是原样的」：
+
+      notches   实际开了几道槽
+      auto_fix  这次有没有走自动修复分支
+    """
+    case = build_case(p, auto_fix=auto_fix)
+    report = check_all(p, case)
+    report["auto_fix"] = auto_fix
+    report["notches"] = sum(1 for o in p.overhangs if needs_notch(p, o)) if auto_fix else 0
+    return case, report
 
 
 def export_case(case: cq.Workplane, out_dir: str, name: str = "case") -> Dict[str, str]:

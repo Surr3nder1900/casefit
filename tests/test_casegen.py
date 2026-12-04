@@ -20,6 +20,8 @@ from casefit import (
     build_and_check,
     build_case,
     check_all,
+    intersection_volume,
+    needs_notch,
     pcb_envelope,
 )
 from casefit.checks import TOL
@@ -149,6 +151,103 @@ def test_case_d_overhang_clears_after_widening_gap():
     assert report["passed"]
     # 外壳长度 = 板长 60 + 两侧间隙 2×3.2 + 两侧壁厚 2×2.0 = 70.4
     assert abs(report["dimensions"]["got"]["x"] - 70.4) <= TOL
+
+
+# ---------- 案例 D 的自动修复：开让位槽 ----------
+# 检查能报错只是第一步。真正的闭环是「报错 → 自己修好 → 再检查通过」。
+# 下面三条覆盖了修复逻辑最容易出错的地方：
+#   修完是不是真的不撞了、没东西要修的时候会不会乱切、槽有没有开在反面。
+
+def _wall_probe(p: CaseParams, side: str) -> cq.Workplane:
+    """在指定那面侧壁的壁厚正中间取一个 0.6mm 立方体探针。
+
+    用体积求交来问「这个位置还有没有料」，比看包围盒或看截图可靠得多：
+    包围盒看不出侧面被挖了个洞，截图在等轴测视角下也容易糊过去。
+    """
+    if side in ("+x", "-x"):
+        d = 1.0 if side == "+x" else -1.0
+        cx, cy = d * (p.inner_l / 2 + p.outer_l / 2) / 2, 0.0
+    else:
+        d = 1.0 if side == "+y" else -1.0
+        cx, cy = 0.0, d * (p.inner_w / 2 + p.outer_w / 2) / 2
+
+    z_low = max(0.5, p.wall + p.standoff_h - p.notch_clear)
+    zc = (z_low + p.body_h) / 2
+    return (
+        cq.Workplane("XY")
+        .workplane(offset=zc - 0.3)
+        .center(cx, cy)
+        .rect(0.6, 0.6)
+        .extrude(0.6)
+    )
+
+
+def test_auto_fix_clears_case_d_without_touching_gap():
+    """案例 D 原样必失败；打开 auto_fix 后必须通过，且外形尺寸一点不变。"""
+    _, before = build_and_check(case_d(gap=0.4))
+    _, after = build_and_check(case_d(gap=0.4), auto_fix=True)
+
+    assert not before["passed"], "案例 D 原样就通过了，说明它已经不撞了，这条测试失去意义"
+    assert after["passed"], f"开了自动修复仍然不过：{after['interference']}"
+    assert after["interference"]["volume"] <= 1e-6
+    assert after["notches"] == 1
+
+    # 开槽是减法，外壳外形三向尺寸必须跟修之前一模一样
+    for axis in ("x", "y", "z"):
+        assert abs(after["dimensions"]["got"][axis] - before["dimensions"]["got"][axis]) <= 1e-9
+
+    # 被切掉的只有那一段侧壁，不能啃进内腔或底板：
+    #   壁厚 2.0 × (槽宽 9.0 + 两侧余量 2×0.4) × 槽高 (18.5 - 6.6) = 233.24 mm³
+    p = case_d(gap=0.4)
+    notch_h = p.body_h - (p.wall + p.standoff_h - p.notch_clear)
+    expect = p.wall * (9.0 + 2 * p.notch_clear) * notch_h
+    removed = before["solid_volume"] - after["solid_volume"]
+    assert abs(removed - expect) <= 1.0, (
+        f"切掉 {removed:.2f} mm³，按壁厚估算应为 {expect:.2f} mm³ —— "
+        f"多出来说明切进了内腔，少了说明槽没切穿"
+    )
+
+
+def test_auto_fix_does_nothing_when_overhang_stops_at_cavity():
+    """探出量小于装配间隙时，器件顶不到壁面，不该动刀。"""
+    o = Overhang(side="+x", depth=0.3, width=9.0, height=3.4)
+    p = CaseParams(pcb_l=60.0, pcb_w=40.0, gap=0.4, heights=[10.0], overhangs=[o])
+
+    raw, before = build_and_check(p)
+    fixed, after = build_and_check(p, auto_fix=True)
+
+    assert not needs_notch(p, o), "探出 0.3mm 没越过 0.4mm 间隙，却判定需要开槽"
+    assert after["notches"] == 0
+    assert abs(after["solid_volume"] - before["solid_volume"]) <= 1e-6
+    assert fixed.val().BoundingBox().xlen == pytest.approx(raw.val().BoundingBox().xlen)
+
+
+@pytest.mark.parametrize(
+    "side,opposite",
+    [("+x", "-x"), ("-x", "+x"), ("+y", "-y"), ("-y", "+y")],
+)
+def test_auto_fix_notch_lands_on_correct_side(side: str, opposite: str):
+    """槽必须开在器件探出的那一面，别把对面墙拆了。
+
+    先证明探针落在实心壁上（修之前切得出料），再证明修完那一面空了、
+    对面那面还在——只断言「体积变小」是不够的，切错方向体积也会变小。
+    """
+    o = Overhang(side=side, depth=3.0, width=9.0, height=3.4)
+    p = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[10.0], overhangs=[o])
+
+    raw, _ = build_and_check(p)
+    fixed, report = build_and_check(p, auto_fix=True)
+
+    assert intersection_volume(raw, _wall_probe(p, side)) > 0.1, (
+        f"{side} 面探针没落在实心壁上，这条测试的基准就不成立"
+    )
+    assert intersection_volume(fixed, _wall_probe(p, side)) <= 1e-6, (
+        f"{side} 面开槽后仍然有料，让位槽没开到位"
+    )
+    assert intersection_volume(fixed, _wall_probe(p, opposite)) > 0.1, (
+        f"{opposite} 面被误切了，槽开反了"
+    )
+    assert report["passed"]
 
 
 @pytest.mark.parametrize(

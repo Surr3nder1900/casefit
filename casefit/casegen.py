@@ -14,14 +14,20 @@ import cadquery as cq
 from .params import CaseParams, Overhang
 
 
-def build_case(p: CaseParams) -> cq.Workplane:
+def build_case(p: CaseParams, auto_fix: bool = False) -> cq.Workplane:
     """按参数生成一个开口朝上的外壳。
 
-    造形顺序很重要，按下面四步走：
+    造形顺序很重要，按下面几步走：
       1. 拉一个实心外轮廓（长方体）
       2. 给四条竖直棱倒圆角  ← 必须在挖腔之前做，否则会把内腔的边也带上
       3. 挖掉内腔，变成一端开口的盒子
       4. 放四根支撑柱，让板子能「架」在底面上方
+      5. （可选）给探出板框的连接器开让位槽 —— 只有 auto_fix=True 才做
+
+    auto_fix 的意义：默认行为是「检查报错、人来改参数」。
+    打开它之后，凡是真的够到侧壁的探出器件，都在对应边上开一道
+    从顶部敞开的槽，把撞墙的那块壁直接让出来。槽开在打印方向上
+    是敞口的，不需要支撑，也不用二次加工。
 
     为什么圆角必须排在挖腔前面：
     挖完内腔之后，模型上有 8 条以上的竖直边，
@@ -63,7 +69,69 @@ def build_case(p: CaseParams) -> cq.Workplane:
     )
     case = case.union(standoffs)
 
+    # --- 5. 自动修复：给够到侧壁的探出器件开让位槽 ---
+    # 放在最后一步是因为它要挖掉已经成形的侧壁：
+    # 提前挖，内腔那一步可能又把槽口封回去。
+    if auto_fix:
+        for o in p.overhangs:
+            if needs_notch(p, o):
+                case = case.cut(_notch_cutter(p, o, p.notch_clear))
+
     return case
+
+
+def needs_notch(p: CaseParams, o: "Overhang") -> bool:
+    """这个探出器件是不是真的够到侧壁了。
+
+    判据只看「探出深度」和「装配间隙」的对比：
+      depth <= gap  → 器件顶到内腔壁面上就停住了，双方没接触，不用开槽；
+      depth >  gap  → 器件已经越过内腔壁面、扎进壁厚里，必须让位。
+
+    这个函数单独拿出来，是为了让「要不要开槽」这件事可以被测试单独断言，
+    而不是只能靠「开完槽体积变小了」倒推。
+    """
+    return o.depth > p.gap + 1e-9
+
+
+def _notch_cutter(p: CaseParams, o: "Overhang", clearance: float) -> cq.Workplane:
+    """造一个「让位槽」的刀具实体，用来从侧壁上切掉一块。
+
+    槽的取向按探出方向走，四条边各自镜像。关键在于三个范围：
+
+      · 沿探测方向的法向（壁厚方向）：从内腔壁面往里退 clearance，
+        一直切到外轮廓之外 1mm —— 两端都要切穿，否则布尔运算会留下薄壳。
+      · 沿板边方向：器件宽度两侧各放 clearance。
+      · 竖直方向：从探出器件底面往下退 clearance，一直切到壳顶之上 1mm。
+        也就是槽在打印方向上是**顶部敞开**的，不需要支撑、不用后加工。
+
+    为什么竖直方向不切到底：底板和下半截侧壁还要承力，
+    只切掉「连接器所在的那一段高度」，盒子才不会变成一片散架。
+    """
+    z0 = max(0.5, p.wall + p.standoff_h - clearance)
+    z1 = p.body_h + 1.0
+
+    if o.side in ("+x", "-x"):
+        sign = 1.0 if o.side == "+x" else -1.0
+        a = sign * (p.inner_l / 2 - clearance)
+        b = sign * (p.outer_l / 2 + 1.0)
+        cx, sx = (a + b) / 2, abs(b - a)
+        cy, sy = o.center, o.width + 2 * clearance
+    elif o.side in ("+y", "-y"):
+        sign = 1.0 if o.side == "+y" else -1.0
+        a = sign * (p.inner_w / 2 - clearance)
+        b = sign * (p.outer_w / 2 + 1.0)
+        cy, sy = (a + b) / 2, abs(b - a)
+        cx, sx = o.center, o.width + 2 * clearance
+    else:
+        raise ValueError(f"未知的探出方向 {o.side!r}")
+
+    return (
+        cq.Workplane("XY")
+        .workplane(offset=z0)
+        .center(cx, cy)
+        .rect(sx, sy)
+        .extrude(z1 - z0)
+    )
 
 
 def _overhang_box(p: CaseParams, o: "Overhang") -> cq.Workplane:
