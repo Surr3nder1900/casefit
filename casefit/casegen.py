@@ -59,20 +59,16 @@ def build_case(
     )
     case = body.cut(cavity)
 
-    # --- 4. 四角支撑柱 ---
-    # 柱子中心相对板中心对称分布，所以正负成对出现。
-    px = p.pcb_l / 2 - p.standoff_inset
-    py = p.pcb_w / 2 - p.standoff_inset
-    points = [(px, py), (-px, py), (-px, -py), (px, -py)]
-
-    standoffs = (
-        cq.Workplane("XY")
-        .workplane(offset=p.wall)
-        .pushPoints(points)
-        .circle(p.standoff_r)
-        .extrude(p.standoff_h)
-    )
-    case = case.union(standoffs)
+    # --- 4. 支撑柱（默认四角对称，也可按安装孔坐标自定义）---
+    points = p.resolved_standoff_positions
+    if points:
+        wp = cq.Workplane("XY").workplane(offset=p.wall).pushPoints(points)
+        if p.standoff_hole_r > 0:
+            # 同心圆一次挤出空心圆柱，直接留出螺丝底孔，避免额外布尔减法
+            standoffs = wp.circle(p.standoff_r).circle(p.standoff_hole_r).extrude(p.standoff_h)
+        else:
+            standoffs = wp.circle(p.standoff_r).extrude(p.standoff_h)
+        case = case.union(standoffs)
 
     # --- 5. 自动修复：给够到侧壁的探出器件开让位槽 ---
     # 放在最后一步是因为它要挖掉已经成形的侧壁：
@@ -91,6 +87,80 @@ def build_case(
                 case = case.cut(_aperture_cutter(p, o, p.aperture_clear))
 
     return case
+
+
+def _lid_lip_notch_cutter(p: CaseParams, o: "Overhang", clearance: float) -> cq.Workplane:
+    """当探出件本身足够高、会碰到上盖止口时，只切掉止口对应区段，保持顶板完整。"""
+    z0 = p.body_h - p.lid_lip_h - 0.5
+    z1 = p.body_h
+
+    if o.side in ("+x", "-x"):
+        sign = 1.0 if o.side == "+x" else -1.0
+        a = sign * (p.lid_lip_inner_l / 2 - clearance)
+        b = sign * (p.outer_l / 2 + 1.0)
+        cx, sx = (a + b) / 2, abs(b - a)
+        cy, sy = o.center, o.width + 2 * clearance
+    elif o.side in ("+y", "-y"):
+        sign = 1.0 if o.side == "+y" else -1.0
+        a = sign * (p.lid_lip_inner_w / 2 - clearance)
+        b = sign * (p.outer_w / 2 + 1.0)
+        cy, sy = (a + b) / 2, abs(b - a)
+        cx, sx = o.center, o.width + 2 * clearance
+    else:
+        raise ValueError(f"未知的探出方向 {o.side!r}")
+
+    return (
+        cq.Workplane("XY")
+        .workplane(offset=z0)
+        .center(cx, cy)
+        .rect(sx, sy)
+        .extrude(z1 - z0)
+    )
+
+
+def build_lid(p: CaseParams, auto_fix: bool = False) -> cq.Workplane:
+    """按参数生成配套上盖（处于盖在底壳顶部的装配坐标）。
+
+    结构分两层：
+      1. 顶板：覆盖底壳外轮廓（outer_l × outer_w），四条竖棱同步倒 fillet_r 圆角，
+         位于 z ∈ [body_h, body_h + lid_thickness]。
+      2. 内嵌止口（lid_lip_h > 0 时）：从顶板下表面向下伸入底壳内腔，
+         与底壳内壁保留单边 lid_clear 滑配间隙，中空挖槽避让内部器件。
+         位于 z ∈ [body_h - lid_lip_h, body_h]。
+
+    保持装配坐标的好处：可直接与底壳和 pcb_envelope(p) 执行联合 0 干涉求交，
+    导出的 STEP 拖进 CAD 也能直接对齐底壳装配。
+    """
+    p.validate()
+
+    # --- 1. 顶板外轮廓 + 圆角 ---
+    lid = (
+        cq.Workplane("XY")
+        .workplane(offset=p.body_h)
+        .rect(p.outer_l, p.outer_w)
+        .extrude(p.lid_thickness)
+    )
+    if p.fillet_r > 0:
+        lid = lid.edges("|Z").fillet(p.fillet_r)
+
+    # --- 2. 内嵌定位止口（微伸入顶板 0.2mm 防止共面布尔退化，不改变总高与体积）---
+    if p.lid_lip_h > 0:
+        overlap = min(0.2, p.lid_thickness / 2.0)
+        lip = (
+            cq.Workplane("XY")
+            .workplane(offset=p.body_h - p.lid_lip_h)
+            .rect(p.lid_lip_outer_l, p.lid_lip_outer_w)
+            .rect(p.lid_lip_inner_l, p.lid_lip_inner_w)
+            .extrude(p.lid_lip_h + overlap)
+        )
+        if auto_fix:
+            lip_bottom = p.body_h - p.lid_lip_h
+            for o in p.overhangs:
+                if needs_notch(p, o) and (p.pcb_top_z + o.height + p.notch_clear > lip_bottom):
+                    lip = lip.cut(_lid_lip_notch_cutter(p, o, p.notch_clear))
+        lid = lid.union(lip)
+
+    return lid
 
 
 def needs_aperture(p: CaseParams, o: "Overhang") -> bool:
@@ -122,10 +192,10 @@ def _aperture_cutter(p: CaseParams, o: "Overhang", clearance: float) -> cq.Workp
     竖直方向从板面（略退 clearance）到器件顶（略高 clearance）；
     壁厚方向从内壁退一点直切到外轮廓之外 1mm，保证两个面都切穿。
     """
-    # 窗口下沿略低于板面：留一点让位，避免插头外壳刮到板边。
-    z0 = p.wall + p.standoff_h - clearance
+    # 窗口下沿略低于板顶面（焊接面），且绝不切进底板。
+    z0 = max(p.wall, p.pcb_top_z - clearance)
     # 窗口上沿略高于器件顶。comp_clear >= 1.0 已经保证它不会顶到壳顶。
-    z1 = p.wall + p.standoff_h + o.height + clearance
+    z1 = p.pcb_top_z + o.height + clearance
 
     if o.side in ("+x", "-x"):
         sign = 1.0 if o.side == "+x" else -1.0
@@ -178,7 +248,7 @@ def _notch_cutter(p: CaseParams, o: "Overhang", clearance: float) -> cq.Workplan
     为什么竖直方向不切到底：底板和下半截侧壁还要承力，
     只切掉「连接器所在的那一段高度」，盒子才不会变成一片散架。
     """
-    z0 = max(0.5, p.wall + p.standoff_h - clearance)
+    z0 = max(p.wall, p.pcb_top_z - clearance)
     z1 = p.body_h + 1.0
 
     if o.side in ("+x", "-x"):
@@ -227,7 +297,7 @@ def _overhang_box(p: CaseParams, o: "Overhang") -> cq.Workplane:
 
     return (
         cq.Workplane("XY")
-        .workplane(offset=p.wall + p.standoff_h)
+        .workplane(offset=p.pcb_top_z)
         .center(cx, cy)
         .rect(sx, sy)
         .extrude(o.height)
@@ -240,14 +310,15 @@ def pcb_envelope(p: CaseParams) -> cq.Workplane:
     这个东西本身不用来打印，只用来做干涉检查：
     如果外壳和它相交，说明有东西会撞上，模型不能交。
 
-    探出板框的器件会在这里鼓出一块——这正是案例 D 要验证的：
-    只按板框建模，USB-C 座子已经插进侧壁里了，检查却还是绿的。
+    竖直方向从板底面（pcb_bottom_z）一直覆盖到最高器件顶部
+    （pcb_top_z + h_tall），板厚与器件高度都算在内。
+    探出板框的器件从板顶面（pcb_top_z）起鼓出一块——这正是案例 D 要验证的。
     """
     env = (
         cq.Workplane("XY")
-        .workplane(offset=p.wall + p.standoff_h)
+        .workplane(offset=p.pcb_bottom_z)
         .rect(p.pcb_l, p.pcb_w)
-        .extrude(p.h_tall)
+        .extrude(p.board_thickness + p.h_tall)
     )
 
     for o in p.overhangs:
@@ -265,14 +336,14 @@ def pcb_plate(p: CaseParams) -> cq.Workplane:
     它跟 `pcb_envelope()` 是两个东西，别混：
 
       · `pcb_envelope()` = 板 + 器件的最外轮廓，用来判干涉（形状是实心的，
-        高度直接顶到最高器件，画出来像一块大方砖）；
+        高度从板底顶到最高器件，画出来像一块大方砖）；
       · `pcb_plate()`    = 真实电路板，1.6mm 薄片，用来在预览图里
         「看见板子确实落在这四根柱子上」。
 
     板子底面坐在支撑柱顶面（z = wall + standoff_h），所以中心抬半个板厚。
     尺寸用 pcb_l × pcb_w，不是内腔尺寸——内腔两侧各留了 gap，板子本来就小一圈。
     """
-    z_center = p.wall + p.standoff_h + p.board_thickness / 2.0
+    z_center = p.pcb_bottom_z + p.board_thickness / 2.0
     return (
         cq.Workplane("XY")
         .box(p.pcb_l, p.pcb_w, p.board_thickness)
@@ -281,23 +352,19 @@ def pcb_plate(p: CaseParams) -> cq.Workplane:
 
 
 def case_volume(case: cq.Workplane) -> float:
-    """取实体体积（mm³）。空模型返回 0 而不是抛异常。"""
-    try:
-        shape = case.val()
-        if shape is None:
-            return 0.0
-        return float(shape.Volume())
-    except Exception:
+    """取实体总体积（mm³）。结果为空实体时返回 0。"""
+    solids = case.solids().vals()
+    if not solids:
         return 0.0
+    return float(sum(s.Volume() for s in solids))
 
 
 def intersection_volume(a: cq.Workplane, b: cq.Workplane) -> float:
     """两个实体的交集体积（mm³）。
 
     0 表示完全不相交 —— 这是我们要的结果。
+    注意：这里不再吞掉几何内核异常。如果 OCCT 布尔运算本身失败，
+    必须暴露给调用方，绝不能静默返回 0 假装「零干涉」。
     """
-    try:
-        inter = a.intersect(b)
-        return case_volume(inter)
-    except Exception:
-        return 0.0
+    inter = a.intersect(b)
+    return case_volume(inter)

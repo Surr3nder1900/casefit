@@ -10,6 +10,7 @@
 from .params import CaseParams, Overhang
 from .casegen import (
     build_case,
+    build_lid,
     case_volume,
     intersection_volume,
     needs_aperture,
@@ -19,19 +20,23 @@ from .casegen import (
 )
 from .checks import (
     build_and_check,
+    build_assembly_and_check,
     check_all,
     check_dimensions,
     check_interference,
+    check_lid,
+    export_assembly,
     export_case,
     format_report,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "CaseParams",
     "Overhang",
     "build_case",
+    "build_lid",
     "needs_notch",
     "needs_aperture",
     "pcb_envelope",
@@ -39,9 +44,12 @@ __all__ = [
     "case_volume",
     "intersection_volume",
     "build_and_check",
+    "build_assembly_and_check",
     "check_all",
     "check_dimensions",
     "check_interference",
+    "check_lid",
+    "export_assembly",
     "export_case",
     "format_report",
 ]

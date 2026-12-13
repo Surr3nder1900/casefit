@@ -17,6 +17,7 @@ import cadquery as cq
 
 from .casegen import (
     build_case,
+    build_lid,
     case_volume,
     intersection_volume,
     needs_aperture,
@@ -48,9 +49,12 @@ def check_interference(p: CaseParams, case: cq.Workplane) -> Dict[str, object]:
     """检查外壳有没有撞到「板子 + 器件」的包络体。
 
     这是整个项目最核心的那条验收标准：
-    任何时候只要这里不为 0，就不许导出、不许提交。
+    任何时候只要这里不为 0，或者求交本身发生几何异常，就不许导出、不许提交。
     """
-    volume = intersection_volume(case, pcb_envelope(p))
+    try:
+        volume = intersection_volume(case, pcb_envelope(p))
+    except Exception as exc:
+        return {"ok": False, "volume": float("nan"), "error": str(exc)}
     return {"ok": volume <= 1e-6, "volume": volume}
 
 
@@ -69,6 +73,42 @@ def check_all(p: CaseParams, case: cq.Workplane) -> Dict[str, object]:
     }
 
 
+def check_lid(
+    p: CaseParams, case: cq.Workplane, lid: cq.Workplane
+) -> Dict[str, object]:
+    """核对配套上盖：尺寸、与「板 + 器件」包络零干涉、与底壳零干涉。
+
+    与底壳共用同一个 `pcb_envelope(p)` 判据：如果止口伸得太深压到器件，
+    或配合间隙写错导致止口啃进底壳侧壁，这里会直接判 FAIL。
+    """
+    bb = lid.val().BoundingBox()
+    got = {"x": bb.xlen, "y": bb.ylen, "z": bb.zlen}
+    want = {"x": p.outer_l, "y": p.outer_w, "z": p.lid_total_h}
+    dims_ok = all(abs(got[k] - want[k]) <= TOL for k in want)
+
+    try:
+        env_vol = intersection_volume(lid, pcb_envelope(p))
+        env_inter: Dict[str, object] = {"ok": env_vol <= 1e-6, "volume": env_vol}
+    except Exception as exc:
+        env_inter = {"ok": False, "volume": float("nan"), "error": str(exc)}
+
+    try:
+        case_vol = intersection_volume(lid, case)
+        case_inter: Dict[str, object] = {"ok": case_vol <= 1e-6, "volume": case_vol}
+    except Exception as exc:
+        case_inter = {"ok": False, "volume": float("nan"), "error": str(exc)}
+
+    solid_volume = case_volume(lid)
+    passed = bool(dims_ok and env_inter["ok"] and case_inter["ok"] and solid_volume > 0)
+    return {
+        "passed": passed,
+        "dimensions": {"ok": dims_ok, "got": got, "want": want},
+        "env_interference": env_inter,
+        "case_interference": case_inter,
+        "solid_volume": solid_volume,
+    }
+
+
 def format_report(report: Dict[str, object]) -> str:
     """把检查结果排版成一段人能读的文字。"""
     dims = report["dimensions"]
@@ -80,10 +120,13 @@ def format_report(report: Dict[str, object]) -> str:
         lines.append(
             f"  {axis}: 实际 {dims['got'][axis]:.3f} / 期望 {dims['want'][axis]:.3f}"
         )
-    lines.append(
-        f"干涉检查：{'通过' if inter['ok'] else '不通过'}"
-        f"（交集体积 {inter['volume']:.6f} mm³）"
-    )
+    if inter.get("error"):
+        lines.append(f"干涉检查：失败（几何求交异常：{inter['error']}）")
+    else:
+        lines.append(
+            f"干涉检查：{'通过' if inter['ok'] else '不通过'}"
+            f"（交集体积 {inter['volume']:.6f} mm³）"
+        )
     lines.append(f"实体体积：{report['solid_volume']:.1f} mm³")
     if report.get("notches"):
         lines.append(f"自动修复：已开 {report['notches']} 道让位槽")
@@ -93,6 +136,32 @@ def format_report(report: Dict[str, object]) -> str:
         lines.append(f"插接窗口：已开 {report['apertures']} 个")
     elif report.get("open_apertures"):
         lines.append("插接窗口：已开启，但没有器件需要开窗")
+
+    lid_rep = report.get("lid")
+    if isinstance(lid_rep, dict):
+        ldims = lid_rep["dimensions"]
+        lenv = lid_rep["env_interference"]
+        lcase = lid_rep["case_interference"]
+        lines.append(
+            f"上盖尺寸：{'通过' if ldims['ok'] else '不通过'}"
+            f"（{ldims['got']['x']:.2f} × {ldims['got']['y']:.2f} × {ldims['got']['z']:.2f} mm）"
+        )
+        if lenv.get("error"):
+            lines.append(f"上盖-器件干涉：失败（求交异常：{lenv['error']}）")
+        else:
+            lines.append(
+                f"上盖-器件干涉：{'通过' if lenv['ok'] else '不通过'}"
+                f"（交集体积 {lenv['volume']:.6f} mm³）"
+            )
+        if lcase.get("error"):
+            lines.append(f"上盖-底壳干涉：失败（求交异常：{lcase['error']}）")
+        else:
+            lines.append(
+                f"上盖-底壳干涉：{'通过' if lcase['ok'] else '不通过'}"
+                f"（交集体积 {lcase['volume']:.6f} mm³）"
+            )
+        lines.append(f"上盖体积：{lid_rep['solid_volume']:.1f} mm³")
+
     lines.append(f"总判定：{'PASS' if report['passed'] else 'FAIL'}")
     return "\n".join(lines)
 
@@ -126,6 +195,18 @@ def build_and_check(
     return case, report
 
 
+def build_assembly_and_check(
+    p: CaseParams, auto_fix: bool = False, apertures: bool = False
+) -> Tuple[cq.Workplane, cq.Workplane, Dict[str, object]]:
+    """同时生成底壳与配套上盖，并执行三方（底壳、上盖、器件包络）联合验收。"""
+    case, report = build_and_check(p, auto_fix=auto_fix, apertures=apertures)
+    lid = build_lid(p, auto_fix=auto_fix)
+    lid_report = check_lid(p, case, lid)
+    report["lid"] = lid_report
+    report["passed"] = bool(report["passed"] and lid_report["passed"])
+    return case, lid, report
+
+
 def export_case(case: cq.Workplane, out_dir: str, name: str = "case") -> Dict[str, str]:
     """导出 STEP 和 STL。
 
@@ -143,6 +224,17 @@ def export_case(case: cq.Workplane, out_dir: str, name: str = "case") -> Dict[st
     cq.exporters.export(case, stl_path, tolerance=0.1, angularTolerance=0.2)
 
     return {"step": step_path, "stl": stl_path}
+
+
+def export_assembly(
+    case: cq.Workplane, lid: cq.Workplane, out_dir: str, name: str = "case"
+) -> Dict[str, str]:
+    """同时导出底壳与配套上盖的 STEP 和 STL（共 4 个文件）。"""
+    paths = export_case(case, out_dir, name=name)
+    lid_paths = export_case(lid, out_dir, name=f"{name}_lid")
+    paths["lid_step"] = lid_paths["step"]
+    paths["lid_stl"] = lid_paths["stl"]
+    return paths
 
 
 def export_refused(case: cq.Workplane, out_dir: str, name: str = "case") -> Dict[str, str]:

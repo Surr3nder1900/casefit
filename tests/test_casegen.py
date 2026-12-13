@@ -9,6 +9,7 @@
 每次改完代码先跑一遍，绿了再提交。
 """
 
+import math
 import time
 
 import cadquery as cq
@@ -18,14 +19,20 @@ from casefit import (
     CaseParams,
     Overhang,
     build_and_check,
+    build_assembly_and_check,
     build_case,
+    build_lid,
     check_all,
+    check_interference,
+    export_assembly,
+    format_report,
     intersection_volume,
     needs_aperture,
     needs_notch,
     pcb_envelope,
     pcb_plate,
 )
+import casefit.checks as checks_mod
 from casefit.checks import TOL
 
 
@@ -90,10 +97,18 @@ def test_inner_cavity_is_bigger_than_pcb():
 
 
 def test_body_height_accounts_for_component():
-    """总高必须容纳：底板 + 支撑柱 + 器件 + 间隙。"""
+    """总高必须容纳：底板 + 支撑柱 + 板厚 + 器件 + 间隙。"""
     params = CaseParams(heights=[20.0])
-    expected = params.wall + params.standoff_h + 20.0 + params.comp_clear
+    expected = params.wall + params.standoff_h + params.board_thickness + 20.0 + params.comp_clear
     assert abs(params.body_h - expected) < 1e-9
+
+
+def test_body_height_includes_board_thickness():
+    """板厚变化必须反映到壳体总高与窗口基准面，不能把板厚吃进安全间隙。"""
+    thin = CaseParams(board_thickness=1.0, heights=[12.0])
+    thick = CaseParams(board_thickness=2.0, heights=[12.0])
+    assert thick.body_h - thin.body_h == pytest.approx(1.0)
+    assert thick.pcb_top_z - thin.pcb_top_z == pytest.approx(1.0)
 
 
 def test_thin_wall_rejected():
@@ -173,7 +188,7 @@ def _wall_probe(p: CaseParams, side: str) -> cq.Workplane:
         d = 1.0 if side == "+y" else -1.0
         cx, cy = 0.0, d * (p.inner_w / 2 + p.outer_w / 2) / 2
 
-    z_low = max(0.5, p.wall + p.standoff_h - p.notch_clear)
+    z_low = max(p.wall, p.pcb_top_z - p.notch_clear)
     zc = (z_low + p.body_h) / 2
     return (
         cq.Workplane("XY")
@@ -199,9 +214,9 @@ def test_auto_fix_clears_case_d_without_touching_gap():
         assert abs(after["dimensions"]["got"][axis] - before["dimensions"]["got"][axis]) <= 1e-9
 
     # 被切掉的只有那一段侧壁，不能啃进内腔或底板：
-    #   壁厚 2.0 × (槽宽 9.0 + 两侧余量 2×0.4) × 槽高 (18.5 - 6.6) = 233.24 mm³
+    #   壁厚 2.0 × (槽宽 9.0 + 两侧余量 2×0.4) × 槽高 (body_h - (pcb_top_z - notch_clear))
     p = case_d(gap=0.4)
-    notch_h = p.body_h - (p.wall + p.standoff_h - p.notch_clear)
+    notch_h = p.body_h - (p.pcb_top_z - p.notch_clear)
     expect = p.wall * (9.0 + 2 * p.notch_clear) * notch_h
     removed = before["solid_volume"] - after["solid_volume"]
     assert abs(removed - expect) <= 1.0, (
@@ -282,7 +297,7 @@ def test_tall_overhang_raises_body_height():
     params = CaseParams(heights=[5.0], overhangs=[tall_dc_jack])
 
     assert params.h_tall == 18.0
-    assert abs(params.body_h - (2.0 + 5.0 + 18.0 + 1.5)) < 1e-9
+    assert abs(params.body_h - (2.0 + 5.0 + 1.6 + 18.0 + 1.5)) < 1e-9
 
 
 def test_overhang_wider_than_board_rejected():
@@ -316,7 +331,7 @@ def _window_probe(
         cx, cy = along, d * (p.inner_w / 2 + p.outer_w / 2) / 2
 
     if z is None:
-        z = p.wall + p.standoff_h + 1.7  # 3.4mm 高器件的竖直中点
+        z = p.pcb_top_z + 1.7  # 3.4mm 高器件的竖直中点（相对板顶面）
 
     return (
         cq.Workplane("XY")
@@ -374,7 +389,7 @@ def test_aperture_edges_within_tenth_mm():
     case, _ = build_and_check(p, apertures=True)
 
     half_w = 9.0 / 2 + p.aperture_clear  # 沿板边方向的半宽（相对 o.center=0）
-    z_top = p.wall + p.standoff_h + 3.4 + p.aperture_clear
+    z_top = p.pcb_top_z + 3.4 + p.aperture_clear
 
     inside = _window_probe(p, "+x", along=half_w - 0.1)
     outside = _window_probe(p, "+x", along=half_w + 0.1)
@@ -533,3 +548,171 @@ def test_board_thickness_must_be_positive():
     params = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[12.0], board_thickness=0.0)
     with pytest.raises(ValueError, match="板厚"):
         params.validate()
+
+
+# ---------- 新增防御校验、支撑柱螺丝孔与内核异常保护 ----------
+
+
+def test_fillet_piercing_inner_corner_rejected():
+    """外圆角半径相对壁厚过大时会把内腔转角削穿，必须在参数层拦截。"""
+    params = CaseParams(pcb_l=60.0, pcb_w=40.0, wall=2.0, fillet_r=6.0)
+    with pytest.raises(ValueError, match="圆角半径"):
+        params.validate()
+
+
+def test_standoff_overlap_and_hole_wall_rejected():
+    """支撑柱半径重叠、螺丝底孔柱壁过薄、自定义柱越界均必须拦截。"""
+    # 柱子内缩 + 半径相加超过板宽一半，四根柱子互相重叠
+    with pytest.raises(ValueError, match="重叠"):
+        CaseParams(pcb_l=12.0, pcb_w=12.0, standoff_inset=4.0, standoff_r=2.5).validate()
+
+    # 螺丝孔太大，柱壁不足 0.6mm
+    with pytest.raises(ValueError, match="柱壁"):
+        CaseParams(standoff_r=2.5, standoff_hole_r=2.1).validate()
+
+    # 自定义支撑柱超出内腔
+    with pytest.raises(ValueError, match="超出内腔"):
+        CaseParams(pcb_l=60.0, pcb_w=40.0, standoff_positions=[(35.0, 0.0)]).validate()
+
+    # 自定义支撑柱两两重叠
+    with pytest.raises(ValueError, match="重叠"):
+        CaseParams(pcb_l=60.0, pcb_w=40.0, standoff_r=2.5, standoff_positions=[(0.0, 0.0), (3.0, 0.0)]).validate()
+
+
+def test_negative_component_height_rejected():
+    """器件高度为负必须拦截。"""
+    with pytest.raises(ValueError, match="器件高度"):
+        CaseParams(heights=[-1.0]).validate()
+
+
+def test_standoff_screw_hole_cuts_exact_cylinder_volume():
+    """支撑柱开螺丝底孔时，减掉的体积应精确等于 4 根同心圆柱孔体积。"""
+    solid_p = CaseParams(pcb_l=60.0, pcb_w=40.0, standoff_r=2.5, standoff_hole_r=0.0)
+    holed_p = CaseParams(pcb_l=60.0, pcb_w=40.0, standoff_r=2.5, standoff_hole_r=1.35)
+
+    _, r_solid = build_and_check(solid_p)
+    _, r_holed = build_and_check(holed_p)
+
+    assert r_holed["passed"]
+    expected_cut = 4 * math.pi * (1.35 ** 2) * solid_p.standoff_h
+    actual_cut = r_solid["solid_volume"] - r_holed["solid_volume"]
+    assert actual_cut == pytest.approx(expected_cut, rel=1e-3)
+
+
+def test_custom_standoff_positions_build_cleanly():
+    """按自定义安装孔坐标放支撑柱，必须能顺利造壳且零干涉通过。"""
+    params = CaseParams(
+        pcb_l=60.0,
+        pcb_w=40.0,
+        standoff_positions=[(-26.0, -16.0), (26.0, -16.0), (26.0, 16.0), (-26.0, 16.0)],
+        standoff_hole_r=1.35,
+    )
+    _, report = build_and_check(params)
+    assert report["passed"]
+    assert report["interference"]["volume"] <= 1e-6
+
+
+def test_check_interference_does_not_swallow_kernel_error(monkeypatch):
+    """OCCT 求交抛异常时必须判为 FAIL 并记录 error，绝不能静默返回 0 假装通过。"""
+    params = CaseParams()
+    case = build_case(params)
+
+    def boom(a, b):
+        raise RuntimeError("simulated OCCT boolean failure")
+
+    monkeypatch.setattr(checks_mod, "intersection_volume", boom)
+    res = check_interference(params, case)
+    assert res["ok"] is False
+    assert "error" in res
+    assert "simulated OCCT" in res["error"]
+
+
+# ---------- 配套上盖（W5）：三方联合干涉检查与装配导出 ----------
+
+
+@pytest.mark.parametrize("name", list(CASES.keys()))
+def test_lid_assembly_passes_all_three_way_checks(name: str):
+    """A/B/C 三案例合盖联合检查必须全部通过：上盖不撞器件，也不撞底壳。"""
+    params = CASES[name]
+    case, lid, report = build_assembly_and_check(params)
+
+    assert report["passed"], f"{name} 合盖联合验收未通过"
+    lid_rep = report["lid"]
+    assert lid_rep["passed"]
+    assert lid_rep["dimensions"]["ok"]
+    assert lid_rep["env_interference"]["ok"]
+    assert lid_rep["case_interference"]["ok"]
+    assert lid_rep["solid_volume"] > 0
+    assert "上盖-器件干涉：通过" in format_report(report)
+    assert "上盖-底壳干涉：通过" in format_report(report)
+
+
+def test_lid_deep_lip_collides_with_component_envelope():
+    """止口伸入深度大于顶部安全间隙时，必须真实判为与器件包络干涉（FAIL）。"""
+    # 默认 comp_clear=1.5mm，止口伸深 2.5mm 会扎进包络体 1.0mm
+    bad = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[12.0], comp_clear=1.5, lid_lip_h=2.5)
+    _, _, report_bad = build_assembly_and_check(bad)
+
+    assert not report_bad["passed"], "止口扎进器件包络体却总判定 PASS，检查失效"
+    assert not report_bad["lid"]["env_interference"]["ok"]
+    assert report_bad["lid"]["env_interference"]["volume"] > 1.0
+
+    # 把顶部安全间隙放宽到 3.0mm（> lid_lip_h 2.5mm）后必须转为 PASS
+    good = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[12.0], comp_clear=3.0, lid_lip_h=2.5)
+    _, _, report_good = build_assembly_and_check(good)
+    assert report_good["passed"]
+    assert report_good["lid"]["env_interference"]["volume"] <= 1e-6
+
+
+def test_lid_flat_without_lip_works():
+    """lid_lip_h=0 生成无止口纯平板盖，高度等于 lid_thickness 且零干涉。"""
+    params = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[10.0], lid_lip_h=0.0, lid_thickness=2.5)
+    _, lid, report = build_assembly_and_check(params)
+
+    assert report["passed"]
+    bb = lid.val().BoundingBox()
+    assert abs(bb.zlen - 2.5) <= 0.01
+
+
+def test_lid_auto_fix_clears_tall_overhang():
+    """探出连接器很高且伸入止口区时，auto_fix 同步削掉止口让位区，保持顶板完整。"""
+    tall_conn = Overhang(side="+x", depth=3.0, width=9.0, height=18.0)
+    params = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[5.0], overhangs=[tall_conn], comp_clear=1.5, lid_lip_h=1.2)
+    _, lid, report = build_assembly_and_check(params, auto_fix=True)
+
+    assert report["passed"]
+    assert report["lid"]["env_interference"]["volume"] <= 1e-6
+    assert report["lid"]["case_interference"]["volume"] <= 1e-6
+    # 顶板完整，总高不变
+    assert abs(lid.val().BoundingBox().zlen - params.lid_total_h) <= 0.01
+
+
+def test_lid_invalid_params_rejected():
+    """非法上盖参数必须在参数层拦截。"""
+    with pytest.raises(ValueError, match="上盖厚度"):
+        CaseParams(lid_thickness=0.5).validate()
+    with pytest.raises(ValueError, match="上盖止口高度"):
+        CaseParams(lid_lip_h=-1.0).validate()
+    with pytest.raises(ValueError, match="上盖配合间隙"):
+        CaseParams(lid_clear=-0.1).validate()
+    with pytest.raises(ValueError, match="上盖止口壁厚"):
+        CaseParams(lid_lip_wall=0.4).validate()
+    with pytest.raises(ValueError, match="内腔净深"):
+        CaseParams(heights=[5.0], lid_lip_h=50.0).validate()
+
+
+def test_export_assembly_writes_four_files_and_roundtrips(tmp_path):
+    """装配导出必须产出 4 个文件，且上盖 STEP 读回包围盒误差 <= 0.01mm。"""
+    params = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[12.0])
+    case, lid, report = build_assembly_and_check(params)
+    assert report["passed"]
+
+    paths = export_assembly(case, lid, str(tmp_path), name="box")
+    assert set(paths.keys()) == {"step", "stl", "lid_step", "lid_stl"}
+    for p in paths.values():
+        assert tmp_path.joinpath(p).exists()
+
+    lid_back = cq.importers.importStep(paths["lid_step"]).val().BoundingBox()
+    assert abs(lid_back.xlen - params.outer_l) <= 0.01
+    assert abs(lid_back.ylen - params.outer_w) <= 0.01
+    assert abs(lid_back.zlen - params.lid_total_h) <= 0.01
