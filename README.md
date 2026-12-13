@@ -4,7 +4,7 @@
 
 **参赛赛道**：工具生态赛道
 **赛事**：AI 驱动硬件开发工具生态热身赛（嘉立创 EDA 主办）
-**状态**：W1 环境与最小闭环已完成 ✅
+**版本与状态**：v0.2（参数化底壳+配套上盖、三方 0 干涉联合判定、自动开槽/开窗、`.epro2` 解析、安装孔对位与支撑柱碰撞预警、统一 CLI 与 CI 已就绪 ✅）
 
 ---
 
@@ -12,15 +12,11 @@
 
 做硬件最烦的一件事：板子画完了，外壳还得从头画一遍。改一次板的尺寸，外壳跟着重来一次。
 
-CaseFit 想做的就是把这个来回砍掉：**板子的参数输入，外壳的参数化模型输出**，中间的避让、间隙、支撑柱高度全部自动算。
-
-当前版本（v0.1）先解决最小闭环：
+CaseFit 想做的就是把这个来回砍掉：**板子的参数或嘉立创 `.epro2` 工程输入，外壳的参数化模型输出**，中间的避让、间隙、支撑柱高度与螺丝孔全部自动算，并用 OpenCASCADE 实体求交给出可进 CI 的 0 干涉数值判定。
 
 ```
-参数 → 外壳实体 → 干涉检查 → STEP / STL
+.epro2 工程 / 参数 → 外壳实体 → 0 干涉求交验收 → STEP / STL / 预览图 / JSON
 ```
-
-后续版本接入嘉立创 EDA 的 `.eprj3` 工程，直接从板卡文件读板框和 BOM。
 
 ---
 
@@ -31,54 +27,65 @@ CaseFit 想做的就是把这个来回砍掉：**板子的参数输入，外壳�
 - Python **3.11 或更高**（本机已验证 3.12.10）
 - CadQuery 2.5+（`pip install` 会自动带上 OpenCASCADE）
 
-### 1. 安装依赖
+### 1. 安装依赖（推荐标准可编辑安装）
 
-只跑 demo：
+在仓库根目录下执行：
 
 ```powershell
-cd D:\gongcheng\casefit
-python -m pip install -r requirements.txt
+# 推荐：安装为可调用包，同时获得 `casefit` 命令与 pytest 测试依赖
+python -m pip install -e ".[dev]"
 ```
 
-要跑测试，加上测试依赖（`requirements-dev.txt` 已经 `-r requirements.txt`，装它一个就够）：
+也可以沿用传统 requirements 文件：
 
 ```powershell
-python -m pip install -r requirements-dev.txt
+python -m pip install -r requirements.txt      # 仅运行依赖
+python -m pip install -r requirements-dev.txt  # 运行 + pytest 测试依赖
 ```
 
 > 首次安装约 1.5GB，会下载 `cadquery-ocp`（OpenCASCADE 绑定）。慢是正常的。
-> 只装 `requirements.txt` 的话环境里**没有 pytest**，第 3 步会报 `No module named pytest`——这不是 bug，是两个文件的分工。
+> 只装 `requirements.txt` 的话环境里**没有 pytest**，跑测试会报 `No module named pytest`——这不是 bug，是两个文件的分工。
 
-### 2. 跑最小 Demo
+### 2. 跑最小 Demo（或直接试用仓库内置样例板）
 
 ```powershell
 python demo_basic.py
 ```
 
-预期输出：
+预期输出（v0.2 起 `body_h` 已计入 `board_thickness = 1.6mm`，确保顶面器件不吃掉安全间隙）：
 
 ```
-==========================================================
+========================================================
 CaseFit 最小 Demo
-==========================================================
+========================================================
 板子尺寸   : 60.0 × 40.0 mm
 外壳外径   : 64.80 × 44.80 mm
-外壳总高   : 20.50 mm
+外壳总高   : 22.10 mm
 最高器件   : 12.0 mm
-----------------------------------------------------------
+--------------------------------------------------------
 尺寸检查：通过
   x: 实际 64.800 / 期望 64.800
   y: 实际 44.800 / 期望 44.800
-  z: 实际 20.500 / 期望 20.500
+  z: 实际 22.100 / 期望 22.100
 干涉检查：通过（交集体积 0.000000 mm³）
-实体体积：13854.8 mm³
+实体体积：14518.3 mm³
 总判定：PASS
-----------------------------------------------------------
-STEP  → D:\gongcheng\casefit\out\case.step  (xx.x KB)
-STL   → D:\gongcheng\casefit\out\case.stl  (xx.x KB)
-----------------------------------------------------------
+--------------------------------------------------------
+STEP  → ...\out\case.step  (60.0 KB)
+STL   → ...\out\case.stl  (63.2 KB)
+--------------------------------------------------------
 搞定。把 out/case.step 拖进 SolidWorks 看看长什么样。
 ```
+
+也可以直接拿仓库自带的脱敏样例工程跑统一 CLI：
+
+```powershell
+python -m casefit inspect examples/sample_board.epro2
+python -m casefit init examples/sample_board.epro2 -o casefit.toml
+python -m casefit build examples/sample_board.epro2 --default-height 2.0 --use-mounting-holes --standoff-hole-r 1.35 --overhang +x:0.0:9.0:3.4 --apertures --with-lid --no-render
+```
+
+（执行过 `pip install -e .` 后可直接把 `python -m casefit` 简写为 `casefit`。）
 
 ### 3. 跑测试
 
@@ -86,7 +93,7 @@ STL   → D:\gongcheng\casefit\out\case.stl  (xx.x KB)
 python -m pytest -v
 ```
 
-预期 `64 passed`。测试需要 `requirements-dev.txt` 里的 pytest。
+预期内置测试 `96 passed`（1 项外部真实工程回归默认 skipped；设置 `CASEFIT_REAL_EPRO2` 环境变量后一并执行）。测试需要 `pytest`。
 
 ### 4. 从零复现（干净环境）
 
@@ -208,24 +215,35 @@ python demo_from_eda.py 主控板.epro2 --height CN3=10.0 --height H1=2.5 --heig
 ```
 casefit/
 ├── casefit/                 # 主包
-│   ├── __init__.py          # 对外接口（只暴露 4 个名字）
-│   ├── params.py            # 参数定义 + 参数自检（只放数字，不放几何）
-│   ├── casegen.py           # 几何造形核心
-│   ├── checks.py            # 验收检查 + 导出
+│   ├── __init__.py          # 对外接口（常用 4 入口 + 判据辅助函数）
+│   ├── __main__.py          # 支持 `python -m casefit`
+│   ├── _console.py          # Windows UTF-8 控制台编码初始化
+│   ├── cli.py               # 统一 CLI（inspect / init / build，支持 TOML 与 --json）
+│   ├── params.py            # 参数定义 + 几何边界自检（只放数字，不放几何）
+│   ├── casegen.py           # 几何造形核心（含螺丝孔支撑柱、让位槽、插接窗口）
+│   ├── checks.py            # 验收检查 + 导出（不吞内核求交异常）
+│   ├── render.py            # VTK 离屏等轴测 / 剖视预览渲染
 │   └── eda/                 # 读嘉立创 EDA 工程
 │       ├── __init__.py
-│       └── epro2.py         # 解析 .epro2 / .epru，取板框、板厚、器件高度
+│       └── epro2.py         # 解析 .epro2 / .epru（板框、板厚、顶底层器件、安装孔）
+├── examples/
+│   └── sample_board.epro2   # 内置脱敏 60×40mm 样例工程（含 4 个 M3 安装孔）
 ├── tests/
-│   ├── test_casegen.py      # 几何测试（五个标准案例 + 边界保护）
-│   └── test_epro2.py        # 解析测试（合成工程 + 真实工程回归）
+│   ├── test_casegen.py      # 几何测试（五个标准案例 + 边界保护 + 螺丝孔/异常保护）
+│   ├── test_epro2.py        # 解析测试（合成工程 + 非原点/圆弧/线段板框 + 真实回归）
+│   └── test_cli.py          # CLI / TOML 配置 / JSON 输出 / VTK 渲染端到端测试
+├── .github/workflows/ci.yml # GitHub Actions 干净环境自动测试（Ubuntu + Windows）
 ├── docs/
 │   ├── 使用教程.md          # 从零到出壳的操作单，带预期输出与报错对照
 │   └── 设计说明.md          # 架构、关键决策与取舍、失败模式、演进路线
-├── conftest.py              # 让 pytest 能找到包，别删
+├── pyproject.toml           # 标准 Python 打包配置与 `casefit` 命令行入口
+├── LICENSE                  # MIT 开源协议
+├── conftest.py              # 让未安装环境下直接跑 pytest 也能找到包
 ├── demo_basic.py            # 最小可跑 Demo（纯参数）
-├── demo_from_eda.py         # 真实工程 Demo（读 .epro2 直接出壳）
-├── requirements.txt          # 运行依赖（cadquery）
-├── requirements-dev.txt      # 测试依赖（含 -r requirements.txt，多一个 pytest）
+├── demo_from_eda.py         # 真实工程 Demo（复用 casefit.cli）
+├── render_preview.py        # 内置五案例的快捷预览入口
+├── requirements.txt         # 运行依赖（cadquery）
+├── requirements-dev.txt     # 测试依赖（含 -r requirements.txt，多一个 pytest）
 └── out/                     # 生成的模型文件（不进版本库）
 ```
 
@@ -244,9 +262,9 @@ casefit/
 自己这台机器上自证，三步：
 
 ```bash
-pip install -r requirements-dev.txt
+pip install -e ".[dev]"
 python demo_basic.py     # 演示款跑通，打印 PASS
-python -m pytest -v      # 40 项，全绿才算数
+python -m pytest -v      # 96 项内置测试全绿（设 CASEFIT_REAL_EPRO2 后含真实工程回归）
 ```
 
 （只装 `requirements.txt` 也能跑 demo，但没有 pytest。）
@@ -269,12 +287,14 @@ python -m pytest -v      # 40 项，全绿才算数
 | 10 | 同参数生成可复现 | 两次体积逐位相同 | `pytest -k deterministic` | 34581.569 mm³ 两次一致 |
 | 11 | 单块板生成 < 30 秒 | 同时留 10s 回归红线防退化 | `pytest -k fast_enough` | 0.03 ~ 0.04s |
 | 12 | 案例 D：自动开让位槽后必须通过 | `auto_fix=True` 后交集体积 = 0，外形尺寸不变 | `pytest -k auto_fix` | 61.20 → 0.000000 mm³，切掉 233.24 mm³ 且只切侧壁 |
-| 13 | 全量测试通过 | 0 failed | `python -m pytest -q` | 64 passed in 4.26s |
+| 13 | 全量测试通过 | 0 failed | `python -m pytest -q` | 96 passed（含两块真实板回归 98 passed） |
 | 14 | 贴边接口必须开得出插接窗口 | 窗口 = 器件 + 0.2mm，四边位置误差 ≤ 0.1mm，外形尺寸不变 | `pytest -k aperture` | 9.2 × 3.6mm，切掉 66.240 mm³，刀具中心偏差 0.000000mm |
 | 15 | 干净环境可复现 | 全新 venv + 全新 clone，只装 requirements 文件，demo 与测试全绿 | 见下节「干净环境复现」，有完整日志 | demo PASS；当时记录 40 passed，现全量 64 passed |
 | 16 | 从 `.epro2` 自动读板框与器件高度 | 板框偏差 ≤ 0.05mm；器件高度与文件里的 DEVICE 属性逐一比对无遗漏；y 轴朝向自动判定 | `pytest -k real_project`（有真实工程时跑） | 60.00 × 60.00mm、板厚 1.600mm、12 个器件、6 个高度未知被如实标出 |
+| 17 | 配套上盖三方联合验收（底壳 + 上盖 + 器件包络） | 上盖包围盒误差 ≤ 0.05mm，与器件包络及底壳交集体积均 ≤ 1e-6 mm³；过深止口必须 FAIL | `pytest -k lid` | A/B/C 三案例全绿；`lid_lip_h=2.5` 必 FAIL，放宽 `comp_clear=3.0` 转 PASS；STEP 读回误差 ≤ 0.01mm |
+| 18 | 支撑柱与板上器件碰撞预警 | 柱身压器件报 `critical`，距柱边不足余量报 `warning`；`--strict-standoffs` 拒绝导出 | `pytest -k standoff_collision` | 精准区分高危/注意等级，安装孔对位或调整内缩后清零 |
 
-补一条不在测试里、但每次演示都跑的：`python demo_basic.py` 输出外壳 64.80 × 44.80 × 20.50mm、实体体积 13854.8 mm³、STEP 60.0KB / STL 63.2KB、总判定 PASS。
+补一条不在测试里、但每次演示都跑的：`python demo_basic.py` 输出外壳 64.80 × 44.80 × 22.10mm（含 1.6mm 板厚）、实体体积 14518.3 mm³、STEP 60.0KB / STL 63.2KB、总判定 PASS。
 
 ### B. 未达成（0 项）
 
@@ -285,8 +305,7 @@ python -m pytest -v      # 40 项，全绿才算数
 | # | 还没做 | 为什么先不做 |
 |---|--------|--------------|
 | 1 | 探出板框的连接器自动识别 | 文件里没有「探出多少」的直接字段，得拿封装包围盒和板框求差；手上两块板的连接器都没探出，拿不到验证样本 |
-| 2 | 支撑柱位置自动对位到真实安装孔 | 现在四个柱子是按板框对称放的，真实板子的安装孔不一定是这个位置 |
-| 3 | 上盖与卡扣 | 现在只出底壳，扣合结构、公差配合都没碰 |
+| 2 | 上盖卡扣 / 锁付螺钉孔结构 | 现已支持带内嵌定位止口的配套上盖与三方联合 0 干涉验收，卡扣悬臂梁与沉头螺钉孔留待下一步 |
 
 ---
 
@@ -379,12 +398,17 @@ print(report["passed"], report["apertures"])          # True 1
 | `gap` | 0.4 | 板边到内壁的单边间隙 | 低于 0.2mm 塞不进去，高于 0.8mm 会晃 |
 | `standoff_h` | 5.0 | 板子离壳底高度 | 给背面贴片器件让位用 |
 | `standoff_r` | 2.5 | 支撑柱半径 | M3 螺钉常规值 |
-| `board_thickness` | 1.6 | 板子本身多厚 | **只影响预览图**，不参与壳体尺寸；`.epro2` 能读出叠层时自动采用实测值 |
-| `standoff_inset` | 3.0 | 支撑柱中心到板边距离 | **要和板子安装孔位置对齐**，否则柱子顶在器件上 |
+| `standoff_hole_r` | 0.0 | 支撑柱螺丝底孔半径 | 0 为实心柱；设如 `1.35` 开 M3 自攻孔，柱壁不足 0.6mm 会被拦截 |
+| `board_thickness` | 1.6 | 板子本身多厚 | **计入 `body_h` 与器件基准面**；`.epro2` 能读出叠层时自动采用实测值 |
+| `standoff_inset` | 3.0 | 支撑柱中心到板边距离 | 未指定 `standoff_positions` 时生效；可开启 `--use-mounting-holes` 自动对位板上安装孔 |
 | `comp_clear` | 1.5 | 器件顶到上盖的间隙 | 低于 1.0mm 打印翘曲会压坏元件，被代码拦截 |
 | `fillet_r` | 3.0 | 竖直棱圆角 | 0 表示不圆角 |
 | `notch_clear` | 0.4 | 自动开让位槽时槽边到器件的单边余量 | 只影响 `auto_fix=True` 的结果，默认路径不受影响 |
 | `aperture_clear` | 0.1 | 插接窗口边到器件的单边余量 | 只影响 `apertures=True`；单边 0.1 = 孔径比器件大 0.2mm |
+| `lid_thickness` | 2.0 | 配套上盖顶板厚度 | 低于 1.0mm 打印易翘裂，被代码拦截 |
+| `lid_lip_h` | 1.2 | 上盖内嵌定位止口高度 | 0 为纯平板盖；默认 1.2 < `comp_clear` 1.5，过大撞到器件会被联合检查拦截 |
+| `lid_lip_wall` | 1.6 | 上盖止口环壁厚 | 低于 0.8mm 被拦截 |
+| `lid_clear` | 0.2 | 上盖止口与底壳内壁的单边配合间隙 | FDM 常用滑配间隙 |
 | `heights` | `[12.0]` | 板上器件高度列表 | **取 max，不是求和** |
 | `overhangs` | `[]` | 探出板框的器件列表（`Overhang`） | **连接器探出板边时必须填**，否则干涉检查看不出来（案例 D） |
 
@@ -406,9 +430,9 @@ print(report["passed"], report["apertures"])          # True 1
 8. **封装里查不到高度的器件要给兜底值**，兜底值就是估算，会在报告里标出来是哪个位号用了估算。
 9. **不输出工程图**。CadQuery 本身不支持出 2D 工程图，需要另外接 FreeCAD TechDraw 或 ezdxf。10 周进度内不打算做。
 10. **不覆盖注塑级模具设计**。只考虑 FDM / 3D 打印。
-11. **外壳是开口朝上的单件**，上盖单独生成还没做。
+11. **配套上盖目前采用内嵌定位止口配合**，悬臂卡扣与顶盖沉头螺钉孔尚未内置。
 12. **没有做结构强度仿真**。壁厚是经验值，不是算出来的。
-13. **支撑柱位置是按板框对称放的**，没有对位到真实安装孔。
+13. **未设置 `--use-mounting-holes` 时支撑柱默认四角对称**；现已提供支撑柱与器件距离碰撞预警（支持 `--strict-standoffs` 严格拦截）以及基于 `.epro2` 安装孔的自动对位。
 
 ---
 
@@ -421,7 +445,8 @@ python render_preview.py      # 默认案例 A
 python render_preview.py B    # 换案例
 python render_preview.py D    # 看连接器撞墙：橙色包络直接扎穿蓝色侧壁
 python render_preview.py D --fix   # 同一块板自动开让位槽后长什么样
-python render_preview.py A --board # 把真实板子（1.6mm 薄片）画进内腔
+python render_preview.py A --board       # 把真实板子（1.6mm 薄片）画进内腔
+python render_preview.py E --open --board --lid  # 合盖剖视图：底壳 + 板子 + 带止口上盖
 ```
 
 会输出两张图到 `out/`（带 `--fix` 时文件名加 `_fixed` 后缀，方便左右对比）：
@@ -478,4 +503,4 @@ python render_preview.py A --board # 把真实板子（1.6mm 薄片）画进内�
 
 ## 许可
 
-待定（提交前补）。
+[MIT License](LICENSE)
