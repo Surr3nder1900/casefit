@@ -1,6 +1,6 @@
 """最小可跑 Demo —— 给一块 60×40mm 的板子套一个壳。
 
-运行方式（在项目根目录 D:\\gongcheng\\casefit 下）：
+运行方式（在项目根目录下）：
 
     python demo_basic.py
 
@@ -13,36 +13,13 @@
 """
 
 import os
-import sys
 
 from casefit import CaseParams, build_and_check, export_case, format_report
+from casefit._console import setup_console
 
 # 固定在项目根目录下输出，不管你在哪个目录敲的 python
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(HERE, "out")
-
-
-def setup_console() -> None:
-    """把 Windows 控制台切到 UTF-8。
-
-    中文 Windows 的控制台默认代码页是 936（GBK），
-    直接 print 出 mm³ 这类字符会抛 UnicodeEncodeError 直接崩掉。
-    这不是代码逻辑问题，是终端编码问题——所以单独在这里治。
-
-    非 Windows 系统直接跳过，Linux/macOS 默认就是 UTF-8。
-    """
-    if os.name != "nt":
-        return
-    try:
-        # >nul 是把 chcp 自己的输出吞掉，不然屏幕上会多一行"活动代码页: 65001"
-        os.system("chcp 65001 >nul")
-    except Exception:
-        pass
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
 
 
 def main() -> int:
