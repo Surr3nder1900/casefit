@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from casefit import CaseParams
 from casefit.cli import main as cli_main
 from casefit.render import render_cutaway, render_preview
@@ -135,6 +137,7 @@ def test_render_suffix_combines_all_flags():
     )
 
 
+@pytest.mark.render
 def test_render_accepts_pathlib_path(tmp_path):
     params = CaseParams(pcb_l=60.0, pcb_w=40.0, heights=[10.0])
     p1 = tmp_path / "nested" / "preview.png"

@@ -17,10 +17,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -28,13 +28,26 @@ jobs:
             pyproject.toml
             requirements*.txt
 
+      - name: Install headless OpenGL libraries (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1 libglx-mesa0 libegl1 libxrender1 libxt6 xvfb
+
       - name: Install package and dev dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
 
-      - name: Run pytest
-        run: python -m pytest -v
+      - name: Run pytest (Ubuntu with Xvfb software OpenGL)
+        if: runner.os == 'Linux'
+        run: |
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x960x24" python -m pytest -v
+
+      - name: Run pytest (Windows without GPU OpenGL 3.2 driver)
+        if: runner.os == 'Windows'
+        run: python -m pytest -v -m "not render"
 
       - name: Run basic demo
         run: python demo_basic.py

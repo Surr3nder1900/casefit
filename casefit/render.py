@@ -91,7 +91,8 @@ def _write_png(renderer: vtk.vtkRenderer, out_path: Path, size: Tuple[int, int])
     win.SetOffScreenRendering(1)
     win.AddRenderer(renderer)
     win.SetSize(*size)
-    win.SetMultiSamples(8)
+    # 依赖下方 w2i.SetScale(2) 做 2x 超采样抗锯齿；关闭硬件 MSAA 以兼容无头软件渲染器（Mesa/Xvfb）
+    win.SetMultiSamples(0)
     win.Render()
 
     w2i = vtk.vtkWindowToImageFilter()

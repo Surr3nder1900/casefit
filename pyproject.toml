@@ -26,3 +26,6 @@ include = ["casefit*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "render: 需要 OpenGL/VTK 渲染上下文的预览出图测试（无 GPU 的 Windows CI 可用 -m 'not render' 跳过）",
+]
