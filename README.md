@@ -1,5 +1,9 @@
 # CaseFit — PCB 到外壳的参数化协同生成器
 
+[![CI](https://github.com/Surr3nder1900/casefit/actions/workflows/ci.yml/badge.svg)](https://github.com/Surr3nder1900/casefit/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 > 读一块 PCB 的尺寸与器件高度，自动生成带正确避让与公差的参数化外壳，改一个数字就能整体重生成。
 
 **参赛赛道**：工具生态赛道
