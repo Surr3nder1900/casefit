@@ -8,6 +8,9 @@ from .epro2 import (
     Board,
     Component,
     Epro2Error,
+    StandoffWarning,
+    check_standoff_collisions,
+    format_standoff_warnings,
     read_board,
     to_case_params,
 )
@@ -16,6 +19,9 @@ __all__ = [
     "Board",
     "Component",
     "Epro2Error",
+    "StandoffWarning",
+    "check_standoff_collisions",
+    "format_standoff_warnings",
     "read_board",
     "to_case_params",
 ]

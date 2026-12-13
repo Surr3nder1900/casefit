@@ -36,6 +36,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import zipfile
 from dataclasses import dataclass, field
@@ -62,8 +63,10 @@ _HEIGHT_KEYS: Tuple[str, ...] = (
 _MM_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*(mm|cm|mil)?\s*$", re.IGNORECASE)
 
 # 封装描述里的高度线索，例如 "插件,D4xL7mm" / "210S-1*2P L=11.6MM"。
-_FOOTPRINT_L_RE = re.compile(r"[x×X]L\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
-_FOOTPRINT_EQ_RE = re.compile(r"\bL\s*=\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_FOOTPRINT_L_RE = re.compile(r"[x×X]L\s*(\d+(?:\.\d+)?)\s*(mm|cm|mil)?", re.IGNORECASE)
+_FOOTPRINT_EQ_RE = re.compile(r"\bL\s*=\s*(\d+(?:\.\d+)?)\s*(mm|cm|mil)?", re.IGNORECASE)
+# 明确属于机械安装孔的封装命名特征（不靠位号字母猜测，避免误杀排针 H1）
+_MOUNTING_HOLE_FP_RE = re.compile(r"(?:mounting[_\-\s]?hole|^hole[_\-]?m\d)", re.IGNORECASE)
 
 
 class Epro2Error(ValueError):
@@ -105,13 +108,17 @@ class Component:
     height_source: str = "unknown"
     """高度是哪来的：`device:<属性名>` / `footprint-text` / `unknown`。"""
 
+    side: str = "top"
+    """器件所在板面：`"top"` / `"bottom"` / `"unknown"`，由 `layerId` 查 `LAYER` 表得到。"""
+
     def describe(self) -> str:
         """给人看的一行描述，报错和日志都用它。"""
         if self.height_mm is None:
             h = f"高度未知（{self.footprint or self.designator}）"
         else:
             h = f"{self.height_mm:.2f}mm（{self.height_source}）"
-        return f"{self.designator} @ ({self.x_mm:.2f}, {self.y_mm:.2f})  {h}"
+        side_tag = " [背面]" if self.side == "bottom" else ""
+        return f"{self.designator}{side_tag} @ ({self.x_mm:.2f}, {self.y_mm:.2f})  {h}"
 
 
 @dataclass(frozen=True)
@@ -140,6 +147,12 @@ class Board:
     source: str = ""
     """来源文件名，方便报错时说清是哪块板。"""
 
+    mounting_holes: Tuple[Tuple[float, float, float], ...] = field(default_factory=tuple)
+    """板上的机械安装孔 `(x_mm, y_mm, diameter_mm)`，原点在板左下角。"""
+
+    out_of_outline: Tuple[str, ...] = field(default_factory=tuple)
+    """原点落在板框之外的器件位号列表（往往是探出板边的连接器）。"""
+
     @property
     def unknown_heights(self) -> Tuple[Component, ...]:
         """高度读不到的器件。调用方必须自己决定怎么处理这一批。"""
@@ -159,8 +172,13 @@ class Board:
             f"器件：{len(self.components)} 个"
             + (f"，其中 {len(self.unknown_heights)} 个高度未知" if self.unknown_heights else ""),
         ]
+        if self.mounting_holes:
+            holes_str = ", ".join(f"({x:.1f}, {y:.1f} Ø{d:.1f})" for x, y, d in self.mounting_holes)
+            lines.append(f"安装孔：{len(self.mounting_holes)} 个 —— {holes_str}")
         if self.flipped_y:
             lines.append("坐标：器件 y 轴与板框相反，已翻转对齐")
+        if self.out_of_outline:
+            lines.append(f"提示：以下器件原点在板框外（可能是探出连接器）—— {'、'.join(self.out_of_outline)}")
         for c in self.components:
             lines.append("  " + c.describe())
         return "\n".join(lines)
@@ -246,24 +264,98 @@ def _layer_id(head: dict) -> Optional[int]:
     return None
 
 
+def _layer_types(pcb: _Section, records: Sequence[Tuple[dict, object]]) -> Dict[int, str]:
+    """构建 `layerId -> layerType`（如 `1 -> 'TOP'`, `2 -> 'BOTTOM'`, `11 -> 'OUTLINE'`）。"""
+    out: Dict[int, str] = {}
+    for i in range(pcb.start, pcb.end):
+        head, pl = records[i]
+        if head.get("type") != "LAYER" or not isinstance(pl, dict):
+            continue
+        lid = _layer_id(head)
+        ltype = pl.get("layerType")
+        if lid is not None and isinstance(ltype, str):
+            out[lid] = ltype.upper()
+    return out
+
+
 # --------------------------------------------------------------------------
 # 中段：板框、板厚、器件
 # --------------------------------------------------------------------------
 
 
-def _poly_points(path: Sequence[object]) -> List[Tuple[float, float]]:
-    """从 POLY 的 `path` 里抽出所有坐标点。
+def _is_num(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
 
-    `path` 是「坐标 + 指令」混排的扁平数组，例如
-    `[x, y, "L", x, y, x, y]` 或 `["R", x0, y0, x1, y1, ...]`。
-    这里只取数字对，够算包围盒。
+
+def _rect_path_bounds(path: Sequence[object]) -> Tuple[float, float, float, float]:
+    """解析 `"R"` 矩形路径：`["R", x, y, width, height, angle?, cornerRadius?]`。
+
+    注意第 3、4 个数是宽和高（不是 x1/y1）；以前把它们当成终点坐标只在原点
+    `(0, 0)` 时碰巧相等，板框一旦平移就会算错尺寸。
     """
-    nums = [v for v in path if isinstance(v, (int, float))]
-    return [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
+    nums = [float(v) for v in path[1:] if _is_num(v)]
+    if len(nums) < 4:
+        raise Epro2Error(f"板框矩形参数不足 4 个：{path!r}")
+    x, y, w, h = nums[0], nums[1], nums[2], nums[3]
+    angle_deg = nums[4] if len(nums) >= 5 else 0.0
+
+    corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
+    if abs(angle_deg) > 1e-9:
+        rad = math.radians(angle_deg)
+        c, s = math.cos(rad), math.sin(rad)
+        pts = [(x + dx * c - dy * s, y + dx * s + dy * c) for dx, dy in corners]
+    else:
+        pts = [(x + dx, y + dy) for dx, dy in corners]
+
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys))
 
 
-def _outline_rect(pcb: _Section, records: Sequence[Tuple[dict, object]]) -> Tuple[float, float, float, float]:
-    """取板框矩形，返回原始 mil 坐标的 `(x0, y0, x1, y1)`。"""
+def _poly_points(path: Sequence[object]) -> List[Tuple[float, float]]:
+    """按指令从 POLY 的 `path` 里抽出坐标顶点。
+
+    `.epru` 的多段线形如 `[x0, y0, "L", x1, y1, x2, y2, "ARC", angle, x3, y3]`。
+    按指令步进可以避免把 `ARC` 的扫掠角等非坐标参数错当成 X/Y 坐标。
+    """
+    pts: List[Tuple[float, float]] = []
+    i = 0
+    n = len(path)
+    cmd = "L"
+    while i < n:
+        token = path[i]
+        if isinstance(token, str):
+            cmd = token.upper()
+            i += 1
+            if cmd == "ARC" and i + 2 < n and _is_num(path[i]) and _is_num(path[i + 1]) and _is_num(path[i + 2]):
+                # ARC 指令格式：["ARC", sweep_angle, end_x, end_y]
+                pts.append((float(path[i + 1]), float(path[i + 2])))
+                i += 3
+                cmd = "L"
+            elif cmd == "CIRCLE" and i + 2 < n and _is_num(path[i]) and _is_num(path[i + 1]) and _is_num(path[i + 2]):
+                cx, cy, r = float(path[i]), float(path[i + 1]), abs(float(path[i + 2]))
+                pts.extend([(cx - r, cy - r), (cx + r, cy + r)])
+                i += 3
+            continue
+
+        if _is_num(token) and i + 1 < n and _is_num(path[i + 1]):
+            pts.append((float(token), float(path[i + 1])))
+            i += 2
+        else:
+            i += 1
+    return pts
+
+
+def _outline_rect(
+    pcb: _Section,
+    records: Sequence[Tuple[dict, object]],
+    layer_types: Optional[Dict[int, str]] = None,
+) -> Tuple[float, float, float, float]:
+    """取板框外接矩形，返回原始 mil 坐标的 `(x0, y0, x1, y1)`。
+
+    优先读取 `polyType == "BOARD_OUTLINE"` 的 `POLY`；若不存在（例如用四条独立线段
+    手绘板框），则回退收集 `OUTLINE` 层所有 `LINE` 的端点计算外接矩形。
+    """
     for i in range(pcb.start, pcb.end):
         head, pl = records[i]
         if head.get("type") != "POLY" or not isinstance(pl, dict):
@@ -276,11 +368,7 @@ def _outline_rect(pcb: _Section, records: Sequence[Tuple[dict, object]]) -> Tupl
             raise Epro2Error("板框 POLY 的 path 是空的")
 
         if path[0] == "R":
-            nums = [v for v in path[1:] if isinstance(v, (int, float))]
-            if len(nums) < 4:
-                raise Epro2Error(f"板框矩形参数不足 4 个：{path!r}")
-            x0, y0, x1, y1 = nums[0], nums[1], nums[2], nums[3]
-            return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+            return _rect_path_bounds(path)
 
         pts = _poly_points(path)
         if not pts:
@@ -289,7 +377,26 @@ def _outline_rect(pcb: _Section, records: Sequence[Tuple[dict, object]]) -> Tupl
         ys = [p[1] for p in pts]
         return (min(xs), min(ys), max(xs), max(ys))
 
-    raise Epro2Error("PCB 里找不到板框（polyType 为 BOARD_OUTLINE 的 POLY）")
+    # 回退：部分工程用多条独立 LINE 在 OUTLINE 层围出板框
+    outline_layers = {lid for lid, lt in (layer_types or {}).items() if lt == "OUTLINE"}
+    if outline_layers:
+        xs: List[float] = []
+        ys: List[float] = []
+        for i in range(pcb.start, pcb.end):
+            head, pl = records[i]
+            if head.get("type") != "LINE" or not isinstance(pl, dict):
+                continue
+            if pl.get("layerId") not in outline_layers:
+                continue
+            for xk, yk in (("startX", "startY"), ("endX", "endY"), ("x1", "y1"), ("x2", "y2")):
+                xv, yv = pl.get(xk), pl.get(yk)
+                if _is_num(xv) and _is_num(yv):
+                    xs.append(float(xv))
+                    ys.append(float(yv))
+        if xs and ys and (max(xs) > min(xs) and max(ys) > min(ys)):
+            return (min(xs), min(ys), max(xs), max(ys))
+
+    raise Epro2Error("PCB 里找不到板框（polyType 为 BOARD_OUTLINE 的 POLY 或 OUTLINE 层线段）")
 
 
 def _board_thickness_mm(pcb: _Section, records: Sequence[Tuple[dict, object]]) -> Optional[float]:
@@ -342,6 +449,17 @@ def _height_from_attributes(attrs: Dict[str, object]) -> Tuple[Optional[float], 
     return None, "unknown"
 
 
+def _convert_unit(value: float, unit: Optional[str]) -> Optional[float]:
+    u = (unit or "mm").lower()
+    if u == "mm":
+        return value
+    if u == "cm":
+        return value * 10.0
+    if u == "mil":
+        return value * MIL
+    return None
+
+
 def _height_from_footprint_text(text: Optional[str]) -> Optional[float]:
     """封装描述里的高度线索，例如 `插件,D4xL7mm` → 7mm。
 
@@ -353,7 +471,9 @@ def _height_from_footprint_text(text: Optional[str]) -> Optional[float]:
     for pattern in (_FOOTPRINT_L_RE, _FOOTPRINT_EQ_RE):
         match = pattern.search(text)
         if match:
-            return float(match.group(1))
+            val = _convert_unit(float(match.group(1)), match.group(2))
+            if val is not None and val > 0:
+                return val
     return None
 
 
@@ -406,11 +526,15 @@ def _decide_y_flip(
     points: Iterable[Tuple[float, float]],
     rect: Tuple[float, float, float, float],
     tol_mil: float = 1.0,
+    min_ratio: float = 0.8,
 ) -> bool:
     """判断要不要把器件坐标的 y 翻过来。
 
-    规则只有一条：**哪种朝向能把全部器件装进板框，就用哪种**。
-    两种都不行说明数据本身对不上，直接报错，不猜。
+    规则：
+      1. 若某种朝向能让 100% 器件落在板框内，直接选用；
+      2. 真实板子上偶有探出板边的连接器原点落在板框外：若一种朝向落框内比例
+         >= 80% 且严格高于另一朝向，则采用该朝向，由调用方把框外器件记录到提示里；
+      3. 两种朝向都不达标说明板框与坐标本身对不上，直接报错，不猜。
     """
     pts = list(points)
     if not pts:
@@ -418,27 +542,66 @@ def _decide_y_flip(
 
     x0, y0, x1, y1 = rect
 
-    def inside(flip: bool) -> bool:
+    def count_inside(flip: bool) -> int:
+        ok = 0
         for x, y in pts:
             yy = -y if flip else y
-            if not (x0 - tol_mil <= x <= x1 + tol_mil):
-                return False
-            if not (y0 - tol_mil <= yy <= y1 + tol_mil):
-                return False
-        return True
+            if (x0 - tol_mil <= x <= x1 + tol_mil) and (y0 - tol_mil <= yy <= y1 + tol_mil):
+                ok += 1
+        return ok
 
-    if inside(False):
+    n = len(pts)
+    in_raw = count_inside(False)
+    in_flip = count_inside(True)
+
+    if in_raw == n:
         return False
-    if inside(True):
+    if in_flip == n:
         return True
 
-    miss = sum(1 for x, y in pts if not (x0 - tol_mil <= x <= x1 + tol_mil and y0 - tol_mil <= y <= y1 + tol_mil))
+    ratio_raw = in_raw / n
+    ratio_flip = in_flip / n
+    if ratio_raw >= min_ratio and in_raw > in_flip:
+        return False
+    if ratio_flip >= min_ratio and in_flip > in_raw:
+        return True
+
+    miss = n - max(in_raw, in_flip)
     raise Epro2Error(
         "器件坐标和板框对不上："
         f"板框 x {x0:.1f}~{x1:.1f} mil、y {y0:.1f}~{y1:.1f} mil，"
-        f"{miss}/{len(pts)} 个器件在板框外，翻转 y 也装不进去。"
+        f"{miss}/{n} 个器件在板框外，翻转 y 也装不进去。"
         "请确认导出的是 PCB 而不是原理图，或者这份工程用了别的坐标约定。"
     )
+
+
+def _extract_holes(
+    pcb: _Section,
+    records: Sequence[Tuple[dict, object]],
+    x0: float,
+    y0: float,
+    flipped: bool,
+    size_x_mm: float,
+    size_y_mm: float,
+) -> List[Tuple[float, float, float]]:
+    """提取板上的机械安装孔（`HOLE` / `MOUNTING_HOLE` 记录）。"""
+    holes: List[Tuple[float, float, float]] = []
+    for i in range(pcb.start, pcb.end):
+        head, pl = records[i]
+        if head.get("type") not in ("HOLE", "MOUNTING_HOLE") or not isinstance(pl, dict):
+            continue
+        raw_x = pl.get("x", pl.get("centerX"))
+        raw_y = pl.get("y", pl.get("centerY"))
+        dia = pl.get("diameter", pl.get("holeDiameter"))
+        if not (_is_num(raw_x) and _is_num(raw_y)):
+            continue
+        x_mm = (float(raw_x) - x0) * MIL
+        y_raw = float(raw_y)
+        y_mm = ((-y_raw if flipped else y_raw) - y0) * MIL
+        d_mm = float(dia) * MIL if _is_num(dia) and float(dia) > 0 else 3.2
+        if 0.0 <= x_mm <= size_x_mm and 0.0 <= y_mm <= size_y_mm:
+            holes.append((x_mm, y_mm, d_mm))
+    return holes
 
 
 # --------------------------------------------------------------------------
@@ -478,7 +641,8 @@ def read_board(path: str | Path) -> Board:
         raise Epro2Error(f"{p.name} 里有 {len(pcbs)} 个 PCB 文档，暂不支持多板工程")
     pcb = pcbs[0]
 
-    rect = _outline_rect(pcb, records)
+    layer_types = _layer_types(pcb, records)
+    rect = _outline_rect(pcb, records, layer_types)
     thickness = _board_thickness_mm(pcb, records)
 
     footprints, devices = _collect_library(sections, records)
@@ -495,12 +659,18 @@ def read_board(path: str | Path) -> Board:
     if not raw_components:
         raise Epro2Error(f"{p.name} 的 PCB 上一个器件都没有")
 
-    # 先定 y 轴朝向：用器件原点就够了，板框矩形是判定依据。
+    # 先定 y 轴朝向：用器件原点和板框矩形判定（允许少量探出连接器在框外）。
     points = [(float(pl["x"]), float(pl["y"])) for pl, _ in raw_components]
     flipped = _decide_y_flip(points, rect)
 
-    x0, y0, y1 = rect[0], rect[1], rect[3]
+    x0, y0, x1, y1 = rect
+    size_x_mm = (x1 - x0) * MIL
+    size_y_mm = (y1 - y0) * MIL
+
+    mounting_holes = _extract_holes(pcb, records, x0, y0, flipped, size_x_mm, size_y_mm)
     components: List[Component] = []
+    out_of_outline: List[str] = []
+
     for pl, attrs in raw_components:
         designator = str(attrs.get("Designator") or "?")
 
@@ -510,6 +680,22 @@ def read_board(path: str | Path) -> Board:
         footprint_name = footprint_meta.get("title")
         device_attrs = device_meta.get("attributes")
         device_attrs = device_attrs if isinstance(device_attrs, dict) else {}
+
+        x_mil = float(pl["x"])
+        y_raw = float(pl["y"])
+        # 翻转只在「原始朝向装不进板框」时启用；之后统一平移到板框左下角。
+        y_mil = (-y_raw if flipped else y_raw) - y0
+        x_mm = (x_mil - x0) * MIL
+        y_mm = y_mil * MIL
+
+        # 明确属于机械安装孔封装的器件：记录到安装孔列表，不作为需要填高度的电子元件。
+        fp_str = str(footprint_name) if footprint_name else None
+        if fp_str and _MOUNTING_HOLE_FP_RE.search(fp_str):
+            m_dia = re.search(r"M(\d+(?:\.\d+)?)", fp_str, re.IGNORECASE)
+            d_mm = float(m_dia.group(1)) if m_dia else 3.2
+            if 0.0 <= x_mm <= size_x_mm and 0.0 <= y_mm <= size_y_mm:
+                mounting_holes.append((x_mm, y_mm, d_mm))
+            continue
 
         height, source = _height_from_attributes(device_attrs)
         if height is None:
@@ -525,32 +711,43 @@ def read_board(path: str | Path) -> Board:
                     source = "footprint-text"
                     break
 
-        x_mil = float(pl["x"])
-        y_raw = float(pl["y"])
-        # 翻转只在「原始朝向装不进板框」时启用；之后统一平移到板框左下角。
-        y_mil = (-y_raw if flipped else y_raw) - y0
+        lid = pl.get("layerId")
+        ltype = layer_types.get(lid, "") if isinstance(lid, int) else ""
+        if ltype == "BOTTOM":
+            side = "bottom"
+        elif ltype == "TOP" or not ltype:
+            side = "top"
+        else:
+            side = "unknown"
+
+        tol_mm = MIL
+        if not (-tol_mm <= x_mm <= size_x_mm + tol_mm and -tol_mm <= y_mm <= size_y_mm + tol_mm):
+            out_of_outline.append(designator)
 
         components.append(
             Component(
                 designator=designator,
-                x_mm=(x_mil - x0) * MIL,
-                y_mm=y_mil * MIL,
+                x_mm=x_mm,
+                y_mm=y_mm,
                 rotation=float(pl.get("angle") or 0.0),
-                footprint=str(footprint_name) if footprint_name else None,
+                footprint=fp_str,
                 lcsc_part=_maybe_str(device_attrs.get("Supplier Part")),
                 part_name=_maybe_str(device_attrs.get("LCSC Part Name")),
                 height_mm=height,
                 height_source=source,
+                side=side,
             )
         )
 
     return Board(
-        size_x_mm=(rect[2] - rect[0]) * MIL,
-        size_y_mm=(rect[3] - rect[1]) * MIL,
+        size_x_mm=size_x_mm,
+        size_y_mm=size_y_mm,
         thickness_mm=thickness,
         components=tuple(components),
         flipped_y=flipped,
         source=p.name,
+        mounting_holes=tuple(mounting_holes),
+        out_of_outline=tuple(out_of_outline),
     )
 
 
@@ -564,10 +761,19 @@ def to_case_params(
     wall: float = 2.0,
     gap: float = 0.4,
     standoff_h: float = 5.0,
+    standoff_r: float = 2.5,
+    standoff_hole_r: float = 0.0,
+    standoff_inset: float = 3.0,
     comp_clear: float = 1.5,
+    fillet_r: float = 3.0,
+    lid_thickness: float = 2.0,
+    lid_lip_h: float = 1.2,
+    lid_lip_wall: float = 1.6,
+    lid_clear: float = 0.2,
     default_height_mm: Optional[float] = None,
     overrides: Optional[Dict[str, float]] = None,
     overhangs: Sequence[Overhang] = (),
+    use_mounting_holes: bool = False,
 ) -> CaseParams:
     """把读出来的板变成外壳参数。
 
@@ -576,10 +782,24 @@ def to_case_params(
     **两个都不给就报错** —— 少算一个器件的高度，壳子做出来就是压坏元件的
     结局，不该静默用一个看起来合理的数字糊过去。
 
-    `overhangs` 还是手填：哪个连接器探出板框多少，文件里没有直接答案
-    （要拿封装包围盒去和板框求差），这一块留给下一步。
+    如果板上存在背面器件（`side == "bottom"`），会额外检查其高度是否超出
+    `standoff_h`，防止背面元件顶到壳底。
     """
     overrides = overrides or {}
+
+    if default_height_mm is not None and default_height_mm < 0:
+        raise Epro2Error(f"兜底高度 default_height_mm={default_height_mm} 不能为负数")
+
+    known_designators = {c.designator for c in board.components}
+    unknown_override_keys = [k for k in overrides if k not in known_designators]
+    if unknown_override_keys:
+        raise Epro2Error(
+            f"overrides 里有板上不存在的位号：{'、'.join(unknown_override_keys)}"
+            "（请检查是否拼写错误）"
+        )
+    for k, v in overrides.items():
+        if float(v) < 0:
+            raise Epro2Error(f"位号 {k} 指定的高度 {v}mm 不能为负数")
 
     def resolve(component: Component) -> float:
         if component.designator in overrides:
@@ -590,8 +810,16 @@ def to_case_params(
             return float(default_height_mm)
         raise KeyError(component.designator)
 
+    top_heights: List[float] = []
+    bottom_conflicts: List[str] = []
     try:
-        heights = [resolve(c) for c in board.components]
+        for c in board.components:
+            h = resolve(c)
+            if c.side == "bottom":
+                if h > standoff_h - 1e-9:
+                    bottom_conflicts.append(f"{c.designator}({h:.2f}mm)")
+            else:
+                top_heights.append(h)
     except KeyError as exc:
         missing = [
             c.designator
@@ -606,18 +834,149 @@ def to_case_params(
             "再或者显式传 default_height_mm 兜底。"
         ) from exc
 
+    if bottom_conflicts:
+        raise Epro2Error(
+            f"背面器件高度超过支撑柱高度 standoff_h={standoff_h}mm："
+            f"{'、'.join(bottom_conflicts)}。请调高 standoff_h。"
+        )
+
+    standoff_positions: Optional[List[Tuple[float, float]]] = None
+    if use_mounting_holes and board.mounting_holes:
+        standoff_positions = [
+            (hx - board.size_x_mm / 2.0, hy - board.size_y_mm / 2.0)
+            for hx, hy, _ in board.mounting_holes
+        ]
+
     params = CaseParams(
         pcb_l=board.size_x_mm,
         pcb_w=board.size_y_mm,
         wall=wall,
         gap=gap,
         standoff_h=standoff_h,
+        standoff_r=standoff_r,
+        standoff_hole_r=standoff_hole_r,
+        standoff_inset=standoff_inset,
+        standoff_positions=standoff_positions,
         comp_clear=comp_clear,
-        heights=heights,
+        fillet_r=fillet_r,
+        lid_thickness=lid_thickness,
+        lid_lip_h=lid_lip_h,
+        lid_lip_wall=lid_lip_wall,
+        lid_clear=lid_clear,
+        heights=top_heights,
         overhangs=list(overhangs),
-        # 板厚直接取叠层实测值（读不到才退回 1.6）；
-        # 它只影响预览图上那块板画多厚，不参与壳体尺寸。
+        # 板厚直接取叠层实测值（读不到才退回 1.6），并参与高度与窗口基准面计算。
         board_thickness=board.thickness_mm or 1.6,
     )
     params.validate()
     return params
+
+
+@dataclass(frozen=True)
+class StandoffWarning:
+    """支撑柱与板上器件距离过近的碰撞预警。
+
+    坐标统一采用板坐标系（板左下角为原点、单位 mm），方便直接在嘉立创 EDA 里核对。
+    """
+
+    standoff_index: int
+    """第几根支撑柱（从 1 开始计数）。"""
+
+    standoff_x_mm: float
+    """支撑柱中心在板坐标系下的 x（mm）。"""
+
+    standoff_y_mm: float
+    """支撑柱中心在板坐标系下的 y（mm）。"""
+
+    designator: str
+    """疑似发生碰撞的器件位号。"""
+
+    side: str
+    """器件所在板面：`"top"` / `"bottom"` / `"unknown"`。"""
+
+    distance_mm: float
+    """支撑柱中心到器件原点的平面距离（mm）。"""
+
+    threshold_mm: float
+    """触发本次预警的距离阈值（`standoff_r + clearance_mm`，单位 mm）。"""
+
+    severity: str
+    """严重等级：`"critical"`（柱身直接覆盖器件原点）或 `"warning"`（距柱边不足安全余量）。"""
+
+    def describe(self) -> str:
+        tag = "高危" if self.severity == "critical" else "注意"
+        face = "背面" if self.side == "bottom" else "正面"
+        reason = "柱身直接落在器件原点下方" if self.severity == "critical" else "距柱边不足安全余量"
+        return (
+            f"[{tag}] 支撑柱 #{self.standoff_index} ({self.standoff_x_mm:.1f}, {self.standoff_y_mm:.1f})"
+            f" 距{face}器件 {self.designator} 仅 {self.distance_mm:.2f}mm"
+            f"（阈值 {self.threshold_mm:.2f}mm，{reason}）"
+        )
+
+
+def check_standoff_collisions(
+    board: Board,
+    params: CaseParams,
+    clearance_mm: float = 1.5,
+) -> List[StandoffWarning]:
+    """检查支撑柱位置是否离板上器件过近（防止柱顶顶在焊脚、背面贴片或角落元件上）。
+
+    判定逻辑：
+      - `distance <= standoff_r`：记为 `critical`（柱顶直接覆盖器件原点）；
+      - `standoff_r < distance <= standoff_r + clearance_mm`：记为 `warning`
+        （器件本体通常有一定封装尺寸，离柱边不到 1.5mm 极易顶到焊盘或本体）。
+    """
+    if clearance_mm < 0:
+        raise ValueError(f"安全余量 clearance_mm={clearance_mm} 不能为负数")
+
+    threshold = params.standoff_r + clearance_mm
+    half_x = board.size_x_mm / 2.0
+    half_y = board.size_y_mm / 2.0
+
+    warnings: List[StandoffWarning] = []
+    for idx, (sx_center, sy_center) in enumerate(params.resolved_standoff_positions, start=1):
+        sx = sx_center + half_x
+        sy = sy_center + half_y
+        for comp in board.components:
+            dist = math.hypot(comp.x_mm - sx, comp.y_mm - sy)
+            if dist <= threshold + 1e-9:
+                severity = "critical" if dist <= params.standoff_r + 1e-9 else "warning"
+                warnings.append(
+                    StandoffWarning(
+                        standoff_index=idx,
+                        standoff_x_mm=sx,
+                        standoff_y_mm=sy,
+                        designator=comp.designator,
+                        side=comp.side,
+                        distance_mm=dist,
+                        threshold_mm=threshold,
+                        severity=severity,
+                    )
+                )
+
+    warnings.sort(
+        key=lambda w: (0 if w.severity == "critical" else 1, w.distance_mm, w.standoff_index, w.designator)
+    )
+    return warnings
+
+
+def format_standoff_warnings(
+    warnings: Sequence[StandoffWarning],
+    *,
+    has_mounting_holes: bool = False,
+) -> str:
+    """把支撑柱碰撞预警列表排版成可读提示并给出可操作建议。"""
+    if not warnings:
+        return ""
+    critical_n = sum(1 for w in warnings if w.severity == "critical")
+    lines = [
+        f"支撑柱碰撞预警：发现 {len(warnings)} 处风险"
+        + (f"（其中高危 {critical_n} 处）" if critical_n else "")
+    ]
+    for w in warnings:
+        lines.append("  " + w.describe())
+    if has_mounting_holes:
+        lines.append("  建议：检测到板上有安装孔，可加 --use-mounting-holes 让支撑柱自动对位，或调整 standoff_inset / standoff_r。")
+    else:
+        lines.append("  建议：调小 standoff_inset / standoff_r，或在代码中用 standoff_positions 指定避开器件的柱位。")
+    return "\n".join(lines)
