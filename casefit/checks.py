@@ -20,6 +20,7 @@ from .casegen import (
     build_lid,
     case_volume,
     intersection_volume,
+    lid_for_print,
     needs_aperture,
     needs_notch,
     pcb_envelope,
@@ -227,13 +228,24 @@ def export_case(case: cq.Workplane, out_dir: str, name: str = "case") -> Dict[st
 
 
 def export_assembly(
-    case: cq.Workplane, lid: cq.Workplane, out_dir: str, name: str = "case"
+    case: cq.Workplane,
+    lid: cq.Workplane,
+    out_dir: str,
+    name: str = "case",
+    *,
+    params: CaseParams | None = None,
 ) -> Dict[str, str]:
-    """同时导出底壳与配套上盖的 STEP 和 STL（共 4 个文件）。"""
+    """同时导出底壳与配套上盖的 STEP/STL；传入 `params` 时额外导出零支撑打印姿态上盖 STL。"""
     paths = export_case(case, out_dir, name=name)
     lid_paths = export_case(lid, out_dir, name=f"{name}_lid")
     paths["lid_step"] = lid_paths["step"]
     paths["lid_stl"] = lid_paths["stl"]
+    if params is not None:
+        print_stl = os.path.join(out_dir, f"{name}_lid_print.stl")
+        cq.exporters.export(
+            lid_for_print(lid, params), print_stl, tolerance=0.1, angularTolerance=0.2
+        )
+        paths["lid_print_stl"] = print_stl
     return paths
 
 

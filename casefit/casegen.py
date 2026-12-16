@@ -48,6 +48,10 @@ def build_case(
     if p.fillet_r > 0:
         body = body.edges("|Z").fillet(p.fillet_r)
 
+    # --- 2.5 外底面防大象脚倒角（只在底面外环切，不伤内腔底面）---
+    if p.bottom_chamfer > 0:
+        body = body.faces("<Z").edges().chamfer(p.bottom_chamfer)
+
     # --- 3. 挖内腔 ---
     # 内腔从底板顶面（z = wall）开始往上切，
     # 高度给 body_h + 5，多切一点保证顶部完全开口，不会留下薄膜。
@@ -69,6 +73,12 @@ def build_case(
         else:
             standoffs = wp.circle(p.standoff_r).extrude(p.standoff_h)
         case = case.union(standoffs)
+
+    # --- 4.5 可选：底板中央散热长圆槽（自动避开全部支撑柱根部 >= 2mm）---
+    if p.vent_slots > 0:
+        vent = _vent_slots_cutter(p)
+        if vent is not None:
+            case = case.cut(vent)
 
     # --- 5. 自动修复：给够到侧壁的探出器件开让位槽 ---
     # 放在最后一步是因为它要挖掉已经成形的侧壁：
@@ -161,6 +171,72 @@ def build_lid(p: CaseParams, auto_fix: bool = False) -> cq.Workplane:
         lid = lid.union(lip)
 
     return lid
+
+
+def lid_for_print(lid: cq.Workplane, p: CaseParams) -> cq.Workplane:
+    """将装配位上盖绕 X 轴翻转 180° 并贴齐 z=0（顶面朝下平放热床、止口朝上，零支撑打印）。"""
+    z_top = p.body_h + p.lid_thickness
+    # 绕 X 轴旋转 180° 后原 z_top 落到 -z_top，再沿 +Z 平移 z_top 即可完美贴齐 z=0
+    return lid.rotate((0, 0, 0), (1, 0, 0), 180.0).translate((0, 0, z_top))
+
+
+def _vent_slots_cutter(p: CaseParams) -> cq.Workplane | None:
+    """在底板中央安全区域生成均匀分布的长圆散热槽刀具，自动避开所有支撑柱。"""
+    # 计算避开支撑柱的安全中心矩形区（保留至少 2mm 加强筋）
+    margin = p.standoff_inset + p.standoff_r + 2.5
+    safe_l = p.pcb_l - 2 * margin
+    safe_w = p.pcb_w - 2 * margin
+    if safe_l < 6.0 or safe_w < 6.0:
+        return None
+
+    n = p.vent_slots
+    # 槽沿短边延伸，沿长边排布（更不易削弱底板抗弯刚度）
+    along_x = safe_l >= safe_w
+    pitch_span = safe_l if along_x else safe_w
+    slot_len = min(safe_w if along_x else safe_l, 24.0)
+    slot_w = min(2.4, max(1.4, pitch_span / (n * 2.2)))
+    if slot_len <= slot_w + 1.0:
+        return None
+
+    # 如果自定义支撑柱，额外跳过会撞到任意柱脚的槽位
+    st_pts = p.resolved_standoff_positions
+    st_clear = p.standoff_r + 1.5
+
+    positions = []
+    if n == 1:
+        offsets = [0.0]
+    else:
+        usable = pitch_span - slot_w
+        step = usable / (n - 1)
+        offsets = [-usable / 2.0 + i * step for i in range(n)]
+
+    for off in offsets:
+        sx, sy = (off, 0.0) if along_x else (0.0, off)
+        hit = False
+        for px, py in st_pts:
+            if along_x:
+                dx = max(0.0, abs(px - sx) - slot_w / 2.0)
+                dy = max(0.0, abs(py - sy) - slot_len / 2.0)
+            else:
+                dx = max(0.0, abs(px - sx) - slot_len / 2.0)
+                dy = max(0.0, abs(py - sy) - slot_w / 2.0)
+            if (dx * dx + dy * dy) ** 0.5 < st_clear:
+                hit = True
+                break
+        if not hit:
+            positions.append((sx, sy))
+
+    if not positions:
+        return None
+
+    angle = 90.0 if along_x else 0.0
+    return (
+        cq.Workplane("XY")
+        .workplane(offset=-0.5)
+        .pushPoints(positions)
+        .slot2D(slot_len, slot_w, angle=angle)
+        .extrude(p.wall + 1.0)
+    )
 
 
 def needs_aperture(p: CaseParams, o: "Overhang") -> bool:

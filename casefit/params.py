@@ -10,7 +10,38 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+
+# 面向不同 3D 打印工艺的实测经验公差预设（壁厚、装配间隙、窗口余量、止口滑配、底边防大象脚倒角）
+PRINT_PRESETS: Dict[str, Dict[str, float]] = {
+    "fdm-pla": {
+        "wall": 2.0,
+        "gap": 0.4,
+        "comp_clear": 1.5,
+        "notch_clear": 0.4,
+        "aperture_clear": 0.15,
+        "lid_clear": 0.2,
+        "bottom_chamfer": 0.6,
+    },
+    "fdm-petg": {
+        "wall": 2.4,
+        "gap": 0.5,
+        "comp_clear": 1.8,
+        "notch_clear": 0.5,
+        "aperture_clear": 0.2,
+        "lid_clear": 0.25,
+        "bottom_chamfer": 0.6,
+    },
+    "sla-resin": {
+        "wall": 1.6,
+        "gap": 0.25,
+        "comp_clear": 1.2,
+        "notch_clear": 0.25,
+        "aperture_clear": 0.1,
+        "lid_clear": 0.12,
+        "bottom_chamfer": 0.4,
+    },
+}
 
 
 @dataclass
@@ -143,6 +174,19 @@ class CaseParams:
     fillet_r: float = 3.0
     """外壳四条竖直棱的圆角半径。0 表示不圆角。"""
 
+    bottom_chamfer: float = 0.0
+    """外壳外底面 45° 倒角尺寸（mm）。
+
+    0 表示直角底边；设为 0.4~0.8mm 可同时消除 FDM 打印首层「大象脚」溢出并改善握持手感。
+    """
+
+    vent_slots: int = 0
+    """底板中央散热通风槽数量。
+
+    0 表示封闭底板；设正整数（如 4~6）会在底板中央安全区域切出均匀分布的长圆散热槽，
+    并自动避开全部支撑柱根部至少 2mm。
+    """
+
     notch_clear: float = 0.4
     """自动修复开让位槽时，槽边到器件轮廓的单边余量（mm）。
 
@@ -199,6 +243,17 @@ class CaseParams:
     一旦这里有东西，包络体就会在对应边上鼓出一块，干涉检查才拦得住
     「内腔按板框算、连接器却已经撞墙」这种事故。
     """
+
+    @classmethod
+    def from_preset(cls, preset: str, **overrides: object) -> "CaseParams":
+        """按 3D 打印工艺预设（`fdm-pla` / `fdm-petg` / `sla-resin`）构造参数。"""
+        key = preset.lower().strip()
+        if key not in PRINT_PRESETS:
+            opts = ", ".join(sorted(PRINT_PRESETS))
+            raise ValueError(f"未知的工艺预设 {preset!r}，可选：{opts}")
+        merged: Dict[str, object] = dict(PRINT_PRESETS[key])
+        merged.update(overrides)
+        return cls(**merged)  # type: ignore[arg-type]
 
     # ---------- 派生尺寸（不用手动填，自动算） ----------
 
@@ -329,6 +384,18 @@ class CaseParams:
 
         if self.fillet_r < 0:
             raise ValueError(f"圆角半径 {self.fillet_r}mm 不能为负数")
+
+        if self.bottom_chamfer < 0:
+            raise ValueError(f"底面倒角 {self.bottom_chamfer}mm 不能为负数")
+
+        if self.bottom_chamfer > min(self.wall * 0.6, 1.5) + 1e-9:
+            raise ValueError(
+                f"底面倒角 {self.bottom_chamfer}mm 过大，不能超过 min(0.6*wall, 1.5) "
+                f"= {min(self.wall * 0.6, 1.5):.2f}mm"
+            )
+
+        if self.vent_slots < 0:
+            raise ValueError(f"散热槽数量 {self.vent_slots} 不能为负数")
 
         if self.fillet_r >= min(self.outer_l, self.outer_w) / 2:
             raise ValueError(
