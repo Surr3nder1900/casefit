@@ -55,4 +55,4 @@ jobs:
       - name: Smoke test CLI with bundled sample board
         run: |
           casefit inspect examples/sample_board.epro2 --json
-          casefit build examples/sample_board.epro2 --default-height 2.0 --use-mounting-holes --standoff-hole-r 1.35 --overhang +x:0.0:9.0:3.4 --apertures --with-lid --no-render --out-dir out/ci
+          casefit build examples/sample_board.epro2 --preset fdm-pla --default-height 2.0 --use-mounting-holes --standoff-hole-r 1.35 --auto-overhangs --apertures --vent-slots 4 --with-lid --html-report --no-render --out-dir out/ci

@@ -8,7 +8,15 @@
 
 **参赛赛道**：工具生态赛道
 **赛事**：AI 驱动硬件开发工具生态热身赛（嘉立创 EDA 主办）
-**版本与状态**：v0.2（参数化底壳+配套上盖、三方 0 干涉联合判定、自动开槽/开窗、`.epro2` 解析、安装孔对位与支撑柱碰撞预警、统一 CLI 与 CI 已就绪 ✅）
+**版本与状态**：v0.3（底壳+带止口上盖三方联检、封装包围盒自动探出/贴边识别、自动闭环求解器、零依赖 MCP Server、离线交互式 3D HTML 报告与跨平台 CI 全线就绪 ✅）
+
+---
+
+## 效果一眼看懂
+
+| 撞墙拦截（案例 D：61.20 mm³ FAIL） | 自动开槽闭环（0.000000 mm³ PASS） | 工业级成品合盖剖视（倒角 + 散热槽 + 齐平开窗 + 上盖止口） |
+| :---: | :---: | :---: |
+| ![案例 D 撞墙干涉](docs/images/case_d_collision.png) | ![案例 D 自动开让位槽](docs/images/case_d_autofix.png) | ![案例 E 合盖成品剖视](docs/images/case_e_lid_cutaway.png) |
 
 ---
 
@@ -16,10 +24,10 @@
 
 做硬件最烦的一件事：板子画完了，外壳还得从头画一遍。改一次板的尺寸，外壳跟着重来一次。
 
-CaseFit 想做的就是把这个来回砍掉：**板子的参数或嘉立创 `.epro2` 工程输入，外壳的参数化模型输出**，中间的避让、间隙、支撑柱高度与螺丝孔全部自动算，并用 OpenCASCADE 实体求交给出可进 CI 的 0 干涉数值判定。
+CaseFit 想做的就是把这个来回砍掉：**板子的参数或嘉立创 `.epro2` 工程输入，直接输出经过 OpenCASCADE 实体求交 0 干涉验收的工业级底壳 + 上盖**——支持自动读取板框/圆角/叠层板厚/安装孔/封装 2D 包围盒、自动识别探出与贴边连接器、自动求解干涉修复方案，并同时提供 **CLI、TOML/JSON、离线交互式 3D HTML 报告与零依赖原生 MCP Server（`casefit-mcp`）**。
 
 ```
-.epro2 工程 / 参数 → 外壳实体 → 0 干涉求交验收 → STEP / STL / 预览图 / JSON
+.epro2 工程 / 参数 → 封装包围盒自动识接口 + 支撑柱碰撞预警 → 外壳+上盖三方联检（可自动求解） → STEP / STL / 打印姿态上盖 / 交互式 3D HTML 报告
 ```
 
 ---
@@ -86,10 +94,10 @@ STL   → ...\out\case.stl  (63.2 KB)
 ```powershell
 python -m casefit inspect examples/sample_board.epro2
 python -m casefit init examples/sample_board.epro2 -o casefit.toml
-python -m casefit build examples/sample_board.epro2 --default-height 2.0 --use-mounting-holes --standoff-hole-r 1.35 --overhang +x:0.0:9.0:3.4 --apertures --with-lid --no-render
+python -m casefit build examples/sample_board.epro2 --preset fdm-pla --default-height 2.0 --use-mounting-holes --standoff-hole-r 1.35 --auto-overhangs --apertures --vent-slots 4 --with-lid --html-report --no-render
 ```
 
-（执行过 `pip install -e .` 后可直接把 `python -m casefit` 简写为 `casefit`。）
+（执行过 `pip install -e .` 后可直接把 `python -m casefit` 简写为 `casefit`，并获得零依赖 AI Agent 服务端命令 `casefit-mcp`。）
 
 ### 3. 跑测试
 
@@ -97,7 +105,7 @@ python -m casefit build examples/sample_board.epro2 --default-height 2.0 --use-m
 python -m pytest -v
 ```
 
-预期内置测试 `96 passed`（1 项外部真实工程回归默认 skipped；设置 `CASEFIT_REAL_EPRO2` 环境变量后一并执行）。测试需要 `pytest`。
+预期内置测试 `111 passed`（1 项外部真实工程回归默认 skipped；设置 `CASEFIT_REAL_EPRO2` 环境变量后一并执行）。测试需要 `pytest`。
 
 ### 4. 从零复现（干净环境）
 
@@ -222,22 +230,27 @@ casefit/
 │   ├── __init__.py          # 对外接口（常用 4 入口 + 判据辅助函数）
 │   ├── __main__.py          # 支持 `python -m casefit`
 │   ├── _console.py          # Windows UTF-8 控制台编码初始化
-│   ├── cli.py               # 统一 CLI（inspect / init / build，支持 TOML 与 --json）
-│   ├── params.py            # 参数定义 + 几何边界自检（只放数字，不放几何）
-│   ├── casegen.py           # 几何造形核心（含螺丝孔支撑柱、让位槽、插接窗口）
-│   ├── checks.py            # 验收检查 + 导出（不吞内核求交异常）
-│   ├── render.py            # VTK 离屏等轴测 / 剖视预览渲染
+│   ├── cli.py               # 统一 CLI（inspect / init / build，支持工艺预设、自动求解、HTML 报告）
+│   ├── html_report.py       # 离线交互式 3D/2D HTML 工程验收报告（支持 360° 旋转与实时剖切）
+│   ├── mcp_server.py        # 零依赖原生 MCP Server（JSON-RPC 2.0 stdio，命令 `casefit-mcp`）
+│   ├── solver.py            # 自动闭环干涉求解器（对比开槽 / 放宽间隙 / 止口调整）
+│   ├── params.py            # 参数定义 + 打印工艺预设 + 几何边界自检（只放数字，不放几何）
+│   ├── casegen.py           # 几何造形核心（底壳、上盖、防大象脚倒角、避柱散热槽、打印翻转）
+│   ├── checks.py            # 三方联合验收检查 + 装配导出（不吞内核求交异常）
+│   ├── render.py            # VTK 离屏等轴测 / 合盖剖视预览渲染
 │   └── eda/                 # 读嘉立创 EDA 工程
 │       ├── __init__.py
-│       └── epro2.py         # 解析 .epro2 / .epru（板框、板厚、顶底层器件、安装孔）
+│       └── epro2.py         # 解析 .epro2/.epru（板框、圆角、封装 2D 包围盒、自动探出、安装孔）
 ├── examples/
-│   └── sample_board.epro2   # 内置脱敏 60×40mm 样例工程（含 4 个 M3 安装孔）
+│   └── sample_board.epro2   # 内置脱敏 60×40mm 样例工程（含真实封装几何与 4 个 M3 安装孔）
 ├── tests/
-│   ├── test_casegen.py      # 几何测试（五个标准案例 + 边界保护 + 螺丝孔/异常保护）
-│   ├── test_epro2.py        # 解析测试（合成工程 + 非原点/圆弧/线段板框 + 真实回归）
-│   └── test_cli.py          # CLI / TOML 配置 / JSON 输出 / VTK 渲染端到端测试
+│   ├── test_casegen.py      # 几何测试（五个标准案例 + 边界保护 + 上盖联检 + 异常保护）
+│   ├── test_epro2.py        # 解析测试（合成工程 + 非原点/圆弧/线段板框 + 碰撞预警 + 真实回归）
+│   ├── test_cli.py          # CLI / TOML 配置 / JSON 输出 / VTK 渲染端到端测试
+│   └── test_advanced.py     # 封装自动探出、工艺预设、自动求解器、MCP 协议与 HTML 报告测试
 ├── .github/workflows/ci.yml # GitHub Actions 干净环境自动测试（Ubuntu + Windows）
 ├── docs/
+│   ├── images/              # README 实测渲染对比图
 │   ├── 使用教程.md          # 从零到出壳的操作单，带预期输出与报错对照
 │   └── 设计说明.md          # 架构、关键决策与取舍、失败模式、演进路线
 ├── pyproject.toml           # 标准 Python 打包配置与 `casefit` 命令行入口
@@ -268,7 +281,7 @@ casefit/
 ```bash
 pip install -e ".[dev]"
 python demo_basic.py     # 演示款跑通，打印 PASS
-python -m pytest -v      # 96 项内置测试全绿（设 CASEFIT_REAL_EPRO2 后含真实工程回归）
+python -m pytest -v      # 111 项内置测试全绿（设 CASEFIT_REAL_EPRO2 后含真实工程回归）
 ```
 
 （只装 `requirements.txt` 也能跑 demo，但没有 pytest。）
@@ -288,15 +301,16 @@ python -m pytest -v      # 96 项内置测试全绿（设 CASEFIT_REAL_EPRO2 后
 | 7 | 探出器件更高时必须抬高总高 | `body_h` 含探出件高度 | `pytest -k tall_overhang` | `h_tall` = 18.0mm |
 | 8 | 非法参数被拦截而非静默生成 | 壁厚/间隙/支撑柱/探出件 4 类均抛 `ValueError` | `pytest -k rejected` | 4 passed |
 | 9 | 导出的 STEP 可被读回且尺寸不变 | 读回包围盒三轴偏差 ≤ 0.01mm | `pytest -k roundtrip` | 偏差 0.000000mm |
-| 10 | 同参数生成可复现 | 两次体积逐位相同 | `pytest -k deterministic` | 34581.569 mm³ 两次一致 |
+| 10 | 同参数生成可复现 | 两次体积逐位相同 | `pytest -k deterministic` | 35629.0 mm³ 两次一致 |
 | 11 | 单块板生成 < 30 秒 | 同时留 10s 回归红线防退化 | `pytest -k fast_enough` | 0.03 ~ 0.04s |
 | 12 | 案例 D：自动开让位槽后必须通过 | `auto_fix=True` 后交集体积 = 0，外形尺寸不变 | `pytest -k auto_fix` | 61.20 → 0.000000 mm³，切掉 233.24 mm³ 且只切侧壁 |
-| 13 | 全量测试通过 | 0 failed | `python -m pytest -q` | 96 passed（含两块真实板回归 98 passed） |
+| 13 | 全量测试通过 | 0 failed | `python -m pytest -q` | 111 passed（含两块真实板回归 113 passed） |
 | 14 | 贴边接口必须开得出插接窗口 | 窗口 = 器件 + 0.2mm，四边位置误差 ≤ 0.1mm，外形尺寸不变 | `pytest -k aperture` | 9.2 × 3.6mm，切掉 66.240 mm³，刀具中心偏差 0.000000mm |
-| 15 | 干净环境可复现 | 全新 venv + 全新 clone，只装 requirements 文件，demo 与测试全绿 | 见下节「干净环境复现」，有完整日志 | demo PASS；当时记录 40 passed，现全量 64 passed |
-| 16 | 从 `.epro2` 自动读板框与器件高度 | 板框偏差 ≤ 0.05mm；器件高度与文件里的 DEVICE 属性逐一比对无遗漏；y 轴朝向自动判定 | `pytest -k real_project`（有真实工程时跑） | 60.00 × 60.00mm、板厚 1.600mm、12 个器件、6 个高度未知被如实标出 |
+| 15 | 干净环境可复现 | 全新 venv + 全新 clone，只装 requirements 文件，demo 与测试全绿 | 见下节「干净环境复现」及 GitHub Actions CI | Ubuntu + Windows 双平台 CI 绿灯；现全量 111 passed |
+| 16 | 从 `.epro2` 自动读板框与器件高度 | 板框偏差 ≤ 0.05mm；器件高度与文件里的 DEVICE 属性逐一比对无遗漏；y 轴朝向自动判定 | `pytest -k real_project`（有真实工程时跑） | 60.00 × 60.00mm、板角 R2.0、板厚 1.600mm、12 个器件全部解析出 2D 封装包围盒 |
 | 17 | 配套上盖三方联合验收（底壳 + 上盖 + 器件包络） | 上盖包围盒误差 ≤ 0.05mm，与器件包络及底壳交集体积均 ≤ 1e-6 mm³；过深止口必须 FAIL | `pytest -k lid` | A/B/C 三案例全绿；`lid_lip_h=2.5` 必 FAIL，放宽 `comp_clear=3.0` 转 PASS；STEP 读回误差 ≤ 0.01mm |
-| 18 | 支撑柱与板上器件碰撞预警 | 柱身压器件报 `critical`，距柱边不足余量报 `warning`；`--strict-standoffs` 拒绝导出 | `pytest -k standoff_collision` | 精准区分高危/注意等级，安装孔对位或调整内缩后清零 |
+| 18 | 支撑柱与板上器件碰撞预警（圆-矩形精确距离） | 柱身压器件封装报 `critical`，距柱边不足余量报 `warning`；`--strict-standoffs` 拒绝导出 | `pytest -k standoff_collision` | 主控板实测检出 CN1（3.42mm）、开关板检出 R3（3.84mm）；安装孔对位后清零 |
+| 19 | 封装包围盒自动识别探出/贴边接口 + 自动求解器 + 原生 MCP | 封装外框求差精确识别 `side/depth/width/center`；求解器自动修至 0 干涉；MCP 5 工具端到端通过 | `pytest tests/test_advanced.py` | 15 passed（含开关板实测检出贴边 CN2、离线 3D HTML 报告与打印姿态上盖 STL） |
 
 补一条不在测试里、但每次演示都跑的：`python demo_basic.py` 输出外壳 64.80 × 44.80 × 22.10mm（含 1.6mm 板厚）、实体体积 14518.3 mm³、STEP 60.0KB / STL 63.2KB、总判定 PASS。
 
@@ -308,8 +322,28 @@ python -m pytest -v      # 96 项内置测试全绿（设 CASEFIT_REAL_EPRO2 后
 
 | # | 还没做 | 为什么先不做 |
 |---|--------|--------------|
-| 1 | 探出板框的连接器自动识别 | 文件里没有「探出多少」的直接字段，得拿封装包围盒和板框求差；手上两块板的连接器都没探出，拿不到验证样本 |
-| 2 | 上盖卡扣 / 锁付螺钉孔结构 | 现已支持带内嵌定位止口的配套上盖与三方联合 0 干涉验收，卡扣悬臂梁与沉头螺钉孔留待下一步 |
+| 1 | 上盖悬臂卡扣 / 顶盖沉头螺钉孔结构 | 现已支持带内嵌定位止口的配套上盖、三方联合 0 干涉验收与零支撑打印翻转 STL，卡扣悬臂梁留待后续结构迭代 |
+| 2 | 非矩形异形（L 形 / 圆形）内腔跟随 | 现已自动读取板角圆角半径并支持圆弧/线段板框外接矩形，多边形直接偏移成异形内腔留待后续 |
+
+---
+
+## AI Agent 原生接入（零依赖 MCP Server）
+
+CaseFit 内置纯 Python 标准库实现的 MCP（JSON-RPC 2.0 over stdio）服务端，无需安装额外 SDK，可直接在 Claude Desktop、Cursor、Antigravity 等支持 MCP 的工具中注册：
+
+```json
+{
+  "mcpServers": {
+    "casefit": {
+      "command": "casefit-mcp"
+    }
+  }
+}
+```
+
+（未全局安装时，也可配置 `"command": "python", "args": ["-m", "casefit.mcp_server"]`。）
+
+提供 5 个工具：`inspect_epro2`、`build_and_check_case`、`auto_solve_case`、`export_case_artifacts`、`generate_config_toml`，支持 AI Agent 自主完成「读 `.epro2` → 发现干涉体积 → 对比开槽/放宽间隙方案并自动求解至 0.000000 mm³ → 导出 STEP/STL/交互式 3D HTML 报告」完整闭环。
 
 ---
 
@@ -353,9 +387,10 @@ print(report["passed"], report["notches"])           # True 1
 - **板边方向**：器件宽度两侧各加 `notch_clear`。
 - **竖直方向**：从器件底面往下退 `notch_clear`，一直切到壳顶之上。朝上敞口意味着**打印时不需要支撑**，也不用二次加工。
 
-底板和下半截侧壁不动，盒子不会散架。案例 D 实测：交集体积 61.20 → **0.000000 mm³**，
-外壳尺寸仍是 64.8 × 44.8 × 18.5mm 一点没变，被切掉的 233.24 mm³ 正好等于
-`壁厚 2.0 × (槽宽 9.0 + 2×0.4) × 槽高 11.9` —— 证明只切了侧壁，没啃进内腔或底板。
+底板和下半截侧壁不动，盒子不会散架。案例 D 实测（`heights=[10.0]`）：交集体积 61.20 → **0.000000 mm³**，
+外壳尺寸仍是 64.8 × 44.8 × 20.1mm 一点没变，被切掉的 233.24 mm³ 正好等于
+`壁厚 2.0 × (槽宽 9.0 + 2×0.4) × 槽高 11.9`，槽高 = 壳顶 20.1 − 槽底 8.2（板顶面 8.6 往下退 0.4）
+—— 证明只切了侧壁，没啃进内腔或底板。
 
 ### 案例 E 的插接窗口：不撞墙，但插头得进得来
 
