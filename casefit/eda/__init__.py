@@ -7,21 +7,27 @@
 from .epro2 import (
     Board,
     Component,
+    DetectedOverhang,
     Epro2Error,
     StandoffWarning,
     check_standoff_collisions,
+    detect_overhangs,
     format_standoff_warnings,
     read_board,
+    suggest_footprint_height,
     to_case_params,
 )
 
 __all__ = [
     "Board",
     "Component",
+    "DetectedOverhang",
     "Epro2Error",
     "StandoffWarning",
     "check_standoff_collisions",
+    "detect_overhangs",
     "format_standoff_warnings",
     "read_board",
+    "suggest_footprint_height",
     "to_case_params",
 ]
