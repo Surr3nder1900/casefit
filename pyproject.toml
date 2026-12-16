@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "casefit"
-version = "0.2.0"
+version = "0.3.0"
 description = "PCB 到外壳的参数化协同生成器：读嘉立创 EDA .epro2 工程，自动生成外壳并执行 0 干涉数值验收"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -20,6 +20,7 @@ dev = [
 
 [project.scripts]
 casefit = "casefit.cli:main"
+casefit-mcp = "casefit.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["casefit*"]

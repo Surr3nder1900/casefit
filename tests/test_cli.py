@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -32,7 +33,7 @@ def test_cli_init_and_build_with_config(tmp_path, capsys):
 
     # 取消注释填上 C1 的高度，启用安装孔对位与螺丝孔
     text = cfg.read_text(encoding="utf-8")
-    text = text.replace('# "C1" = 2.0', '"C1" = 1.5')
+    text = re.sub(r'#\s*"C1"\s*=\s*[\d.]+', '"C1" = 1.5', text)
     text = text.replace("standoff_hole_r = 0.0", "standoff_hole_r = 1.35")
     cfg.write_text(text, encoding="utf-8")
     capsys.readouterr()

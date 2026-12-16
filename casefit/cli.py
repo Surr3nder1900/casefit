@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import (
+    PRINT_PRESETS,
     CaseParams,
     Overhang,
     build_and_check,
@@ -37,10 +38,13 @@ from .eda import (
     Epro2Error,
     StandoffWarning,
     check_standoff_collisions,
+    detect_overhangs,
     format_standoff_warnings,
     read_board,
+    suggest_footprint_height,
     to_case_params,
 )
+from .solver import auto_solve_case
 
 
 def parse_height_args(items: List[str]) -> Dict[str, float]:
@@ -119,6 +123,7 @@ def board_to_dict(board: Board) -> Dict[str, Any]:
         "source": board.source,
         "size_x_mm": round(board.size_x_mm, 4),
         "size_y_mm": round(board.size_y_mm, 4),
+        "corner_radius_mm": round(board.corner_radius_mm, 4),
         "thickness_mm": round(board.thickness_mm, 4) if board.thickness_mm is not None else None,
         "flipped_y": board.flipped_y,
         "max_height_mm": board.max_height_mm,
@@ -166,10 +171,12 @@ def generate_config_template(board: Board) -> str:
     """根据已解析的板卡信息生成带注释的 `casefit.toml` 草稿。"""
     use_holes = bool(board.mounting_holes)
     preview_warnings = _preview_standoff_warnings(board, use_mounting_holes=use_holes)
+    detected = detect_overhangs(board)
 
     lines = [
         f"# CaseFit 配置文件（由 {board.source} 自动生成）",
         f"# 板框：{board.size_x_mm:.2f} x {board.size_y_mm:.2f} mm"
+        + (f"，板角 R{board.corner_radius_mm:.1f}" if board.corner_radius_mm > 0.05 else "")
         + (f"，板厚 {board.thickness_mm:.3f} mm" if board.thickness_mm else ""),
     ]
     if preview_warnings:
@@ -180,6 +187,7 @@ def generate_config_template(board: Board) -> str:
         [
             "",
             "[case]",
+            '# preset = "fdm-pla"     # 可选工艺预设：fdm-pla / fdm-petg / sla-resin',
             "wall = 2.0",
             "gap = 0.4",
             "standoff_h = 5.0",
@@ -188,6 +196,8 @@ def generate_config_template(board: Board) -> str:
             "standoff_hole_r = 0.0    # 需要螺丝底孔可设为如 1.35（M3 自攻孔）",
             "comp_clear = 1.5",
             "fillet_r = 3.0",
+            "bottom_chamfer = 0.0     # 外底面防大象脚 45° 倒角，FDM 推荐 0.6",
+            "vent_slots = 0           # 底板中央自动避柱散热槽数量，如 4",
             "with_lid = false         # 设为 true 同时生成配套带止口上盖并联合验收",
             "lid_thickness = 2.0",
             "lid_lip_h = 1.2",
@@ -195,6 +205,7 @@ def generate_config_template(board: Board) -> str:
             "lid_clear = 0.2",
             "auto_fix = false         # 撞墙的探出连接器是否自动开顶部敞口让位槽",
             "apertures = false        # 贴边可插接器件是否自动开封闭插接窗口",
+            f"auto_overhangs = {'true' if detected else 'false'}",
             f"use_mounting_holes = {'true' if use_holes else 'false'}",
             "# default_height = 2.0   # 取消注释可给所有未知高度器件统一兜底",
             "",
@@ -205,30 +216,60 @@ def generate_config_template(board: Board) -> str:
     if board.unknown_heights:
         for c in board.unknown_heights:
             fp = c.footprint or "未知封装"
-            lines.append(f'# "{c.designator}" = 2.0   # {fp} @ ({c.x_mm:.1f}, {c.y_mm:.1f})')
+            hint = suggest_footprint_height(c.footprint)
+            if hint is not None:
+                h_ref, note = hint
+                lines.append(
+                    f'# "{c.designator}" = {h_ref:.1f}   # {fp}（{note}，请实测复核）@ ({c.x_mm:.1f}, {c.y_mm:.1f})'
+                )
+            else:
+                lines.append(f'# "{c.designator}" = 2.0   # {fp} @ ({c.x_mm:.1f}, {c.y_mm:.1f})')
     else:
         lines.append("# 所有器件均已从工程文件读到高度，按需覆盖即可。")
 
-    lines.extend(
-        [
-            "",
-            "# 探出板框或贴边需要开窗的接口，取消注释并按实测填写：",
-            '# [[overhangs]]',
-            '# side = "+x"           # "+x" / "-x" / "+y" / "-y"',
-            "# depth = 0.0           # 探出板框距离（mm），0 表示贴齐板边",
-            "# width = 9.0           # 沿板边宽度（mm）",
-            "# height = 3.4          # 相对板顶面高度（mm）",
-            "# center = 0.0          # 沿板边相对板中心的偏移（mm）",
-            "# accessible = true     # 是否需要对外插接",
-            "",
-        ]
-    )
+    if detected:
+        lines.append("")
+        lines.append(f"# 以下 {len(detected)} 处接口已由封装包围盒自动检出（auto_overhangs = true 时自动生效，也可取消注释手调）：")
+        for d in detected:
+            h_est = d.height_mm if d.height_mm is not None else 3.4
+            lines.extend(
+                [
+                    f"# [[overhangs]]  # {d.describe()}",
+                    f'# side = "{d.side}"',
+                    f"# depth = {d.depth:.2f}",
+                    f"# width = {d.width:.2f}",
+                    f"# height = {h_est:.2f}",
+                    f"# center = {d.center:.2f}",
+                    "# accessible = true",
+                ]
+            )
+    else:
+        lines.extend(
+            [
+                "",
+                "# 探出板框或贴边需要开窗的接口，取消注释并按实测填写：",
+                "# [[overhangs]]",
+                '# side = "+x"           # "+x" / "-x" / "+y" / "-y"',
+                "# depth = 0.0           # 探出板框距离（mm），0 表示贴齐板边",
+                "# width = 9.0           # 沿板边宽度（mm）",
+                "# height = 3.4          # 相对板顶面高度（mm）",
+                "# center = 0.0          # 沿板边相对板中心的偏移（mm）",
+                "# accessible = true     # 是否需要对外插接",
+            ]
+        )
+    lines.append("")
     return "\n".join(lines)
 
 
 def _add_build_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("project", type=Path, help=".epro2 或 .epru 工程文件")
     parser.add_argument("-c", "--config", type=Path, default=None, help="TOML 配置文件（如 casefit.toml）")
+    parser.add_argument(
+        "--preset",
+        choices=sorted(PRINT_PRESETS.keys()),
+        default=None,
+        help="3D 打印工艺预设（fdm-pla / fdm-petg / sla-resin）",
+    )
     parser.add_argument("--default-height", type=float, default=None, help="高度未知器件的兜底值（mm）")
     parser.add_argument("--height", action="append", default=[], metavar="位号=高度", help="按位号指定高度，可重复")
     parser.add_argument(
@@ -238,6 +279,7 @@ def _add_build_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="side:depth:width:height[:center[:accessible]]",
         help="声明探出或贴边接口（如 +x:3.0:9.0:3.4），可重复",
     )
+    parser.add_argument("--auto-overhangs", action="store_true", default=None, help="自动从封装包围盒识别探出/贴边接口")
     parser.add_argument("--wall", type=float, default=None, help="侧壁与底板厚度（mm），默认 2.0")
     parser.add_argument("--gap", type=float, default=None, help="板边到内壁装配间隙（mm），默认 0.4")
     parser.add_argument("--standoff-h", type=float, default=None, help="支撑柱高度（mm），默认 5.0")
@@ -248,17 +290,21 @@ def _add_build_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--strict-standoffs", action="store_true", default=None, help="存在高危支撑柱碰撞时拒绝导出")
     parser.add_argument("--comp-clear", type=float, default=None, help="器件顶部安全间隙（mm），默认 1.5")
     parser.add_argument("--fillet-r", type=float, default=None, help="外壁竖棱圆角半径（mm），默认 3.0")
+    parser.add_argument("--bottom-chamfer", type=float, default=None, help="底面防大象脚 45° 倒角（mm），默认 0")
+    parser.add_argument("--vent-slots", type=int, default=None, help="底板自动避柱散热槽数量，默认 0")
     parser.add_argument("--with-lid", action="store_true", default=None, help="同时生成配套上盖并执行三方联合干涉验收")
     parser.add_argument("--lid-thickness", type=float, default=None, help="上盖顶板厚度（mm），默认 2.0")
     parser.add_argument("--lid-lip-h", type=float, default=None, help="上盖内嵌止口高度（mm），默认 1.2")
     parser.add_argument("--lid-lip-wall", type=float, default=None, help="上盖止口壁厚（mm），默认 1.6")
     parser.add_argument("--lid-clear", type=float, default=None, help="上盖止口单边滑配间隙（mm），默认 0.2")
     parser.add_argument("--auto-fix", action="store_true", default=None, help="为撞墙的探出器件自动开让位槽")
+    parser.add_argument("--auto-solve", action="store_true", default=None, help="发生干涉时自动搜索最优 0 干涉方案并应用")
     parser.add_argument("--apertures", action="store_true", default=None, help="为贴边可插接器件自动开插接窗口")
     parser.add_argument("--use-mounting-holes", action="store_true", default=None, help="支撑柱自动对位到板上安装孔")
     parser.add_argument("--out-dir", type=Path, default=Path("out"), help="产物输出目录，默认 out/")
     parser.add_argument("--name", type=str, default=None, help="导出文件名前缀（默认跟随工程文件名）")
     parser.add_argument("--no-render", action="store_true", help="只导出 STEP/STL，不渲染预览图")
+    parser.add_argument("--html-report", action="store_true", help="额外生成离线交互式 3D/2D HTML 工程验收报告")
     parser.add_argument("--show-board", action="store_true", help="预览图里一并画出真实板厚薄片")
     parser.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 格式输出结果（适合 CI / Agent）")
 
@@ -279,6 +325,12 @@ def run_inspect(args: argparse.Namespace) -> int:
 
     use_holes = bool(getattr(args, "use_mounting_holes", False))
     warnings = _preview_standoff_warnings(board, use_mounting_holes=use_holes)
+    detected = detect_overhangs(board)
+    height_hints = {}
+    for c in board.unknown_heights:
+        h = suggest_footprint_height(c.footprint)
+        if h is not None:
+            height_hints[c.designator] = {"suggested_height_mm": h[0], "note": h[1]}
 
     if args.as_json:
         print(
@@ -286,7 +338,9 @@ def run_inspect(args: argparse.Namespace) -> int:
                 {
                     "ok": True,
                     "board": board_to_dict(board),
+                    "detected_overhangs": [asdict(d) for d in detected],
                     "standoff_warnings": [asdict(w) for w in warnings],
+                    "height_hints": height_hints,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -294,6 +348,11 @@ def run_inspect(args: argparse.Namespace) -> int:
         )
     else:
         print(board.describe())
+        if detected:
+            print()
+            print(f"自动检出探出/贴边接口：{len(detected)} 处（可在 build 时加 --auto-overhangs 自动启用）")
+            for d in detected:
+                print("  " + d.describe())
         if warnings:
             print()
             print(format_standoff_warnings(warnings, has_mounting_holes=bool(board.mounting_holes)))
@@ -369,24 +428,44 @@ def run_build(args: argparse.Namespace) -> int:
     except (ValueError, KeyError) as exc:
         return _emit_error(f"参数解析失败：{exc}", as_json=as_json, code=2)
 
+    preset_name = pick(getattr(args, "preset", None), "preset", None)
+    preset_defaults: Dict[str, Any] = {}
+    if preset_name is not None:
+        if preset_name not in PRINT_PRESETS:
+            return _emit_error(f"未知的工艺预设：{preset_name}", as_json=as_json, code=2)
+        preset_defaults = dict(PRINT_PRESETS[preset_name])
+
+    def pick_preset(cli_val: Any, key: str, fallback: Any) -> Any:
+        if cli_val is not None:
+            return cli_val
+        if key in case_cfg:
+            return case_cfg[key]
+        if key in preset_defaults:
+            return preset_defaults[key]
+        return fallback
+
     default_height = pick(args.default_height, "default_height", None)
-    wall = float(pick(args.wall, "wall", 2.0))
-    gap = float(pick(args.gap, "gap", 0.4))
+    wall = float(pick_preset(args.wall, "wall", 2.0))
+    gap = float(pick_preset(args.gap, "gap", 0.4))
     standoff_h = float(pick(args.standoff_h, "standoff_h", 5.0))
     standoff_r = float(pick(getattr(args, "standoff_r", None), "standoff_r", 2.5))
     standoff_inset = float(pick(getattr(args, "standoff_inset", None), "standoff_inset", 3.0))
     standoff_hole_r = float(pick(getattr(args, "standoff_hole_r", None), "standoff_hole_r", 0.0))
     standoff_clearance = float(getattr(args, "standoff_clearance", 1.5))
     strict_standoffs = bool(pick(getattr(args, "strict_standoffs", None), "strict_standoffs", False))
-    comp_clear = float(pick(getattr(args, "comp_clear", None), "comp_clear", 1.5))
+    comp_clear = float(pick_preset(getattr(args, "comp_clear", None), "comp_clear", 1.5))
     fillet_r = float(pick(getattr(args, "fillet_r", None), "fillet_r", 3.0))
+    bottom_chamfer = float(pick_preset(getattr(args, "bottom_chamfer", None), "bottom_chamfer", 0.0))
+    vent_slots = int(pick(getattr(args, "vent_slots", None), "vent_slots", 0))
     with_lid = bool(pick(getattr(args, "with_lid", None), "with_lid", False))
     lid_thickness = float(pick(getattr(args, "lid_thickness", None), "lid_thickness", 2.0))
     lid_lip_h = float(pick(getattr(args, "lid_lip_h", None), "lid_lip_h", 1.2))
     lid_lip_wall = float(pick(getattr(args, "lid_lip_wall", None), "lid_lip_wall", 1.6))
-    lid_clear = float(pick(getattr(args, "lid_clear", None), "lid_clear", 0.2))
+    lid_clear = float(pick_preset(getattr(args, "lid_clear", None), "lid_clear", 0.2))
     auto_fix = bool(pick(getattr(args, "auto_fix", None), "auto_fix", False))
+    auto_solve = bool(pick(getattr(args, "auto_solve", None), "auto_solve", False))
     apertures = bool(pick(getattr(args, "apertures", None), "apertures", False))
+    auto_overhangs = bool(pick(getattr(args, "auto_overhangs", None), "auto_overhangs", False))
     use_mounting_holes = bool(pick(getattr(args, "use_mounting_holes", None), "use_mounting_holes", False))
 
     if not as_json:
@@ -409,6 +488,8 @@ def run_build(args: argparse.Namespace) -> int:
             standoff_inset=standoff_inset,
             comp_clear=comp_clear,
             fillet_r=fillet_r,
+            bottom_chamfer=bottom_chamfer,
+            vent_slots=vent_slots,
             lid_thickness=lid_thickness,
             lid_lip_h=lid_lip_h,
             lid_lip_wall=lid_lip_wall,
@@ -417,16 +498,32 @@ def run_build(args: argparse.Namespace) -> int:
             overrides=overrides,
             overhangs=overhangs,
             use_mounting_holes=use_mounting_holes,
+            auto_overhangs=auto_overhangs,
         )
         standoff_warnings = check_standoff_collisions(board, params, clearance_mm=standoff_clearance)
     except (Epro2Error, ValueError) as exc:
         return _emit_error(f"参数还没齐或不合法：{exc}", as_json=as_json, code=2)
 
+    solve_info: Optional[Dict[str, Any]] = None
     lid = None
     if with_lid:
         case, lid, report = build_assembly_and_check(params, auto_fix=auto_fix, apertures=apertures)
     else:
         case, report = build_and_check(params, auto_fix=auto_fix, apertures=apertures)
+
+    if auto_solve and not report["passed"]:
+        solved = auto_solve_case(params, with_lid=with_lid, apertures=apertures)
+        solve_info = solved.to_dict()
+        if solved.best is not None:
+            params = solved.best.params
+            auto_fix = solved.best.auto_fix
+            if with_lid:
+                case, lid, report = build_assembly_and_check(params, auto_fix=auto_fix, apertures=apertures)
+            else:
+                case, report = build_and_check(params, auto_fix=auto_fix, apertures=apertures)
+            if not as_json:
+                print(f"自动求解生效：{solved.best.summary}")
+                print()
 
     has_critical_standoff = any(w.severity == "critical" for w in standoff_warnings)
     if strict_standoffs and has_critical_standoff:
@@ -454,6 +551,7 @@ def run_build(args: argparse.Namespace) -> int:
                         "board": board_to_dict(board),
                         "standoff_warnings": [asdict(w) for w in standoff_warnings],
                         "report": report,
+                        "solve": solve_info,
                         "exported": {},
                     },
                     ensure_ascii=False,
@@ -470,7 +568,7 @@ def run_build(args: argparse.Namespace) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     stem = getattr(args, "name", None) or args.project.stem
     if with_lid and lid is not None:
-        paths = export_assembly(case, lid, str(args.out_dir), name=stem)
+        paths = export_assembly(case, lid, str(args.out_dir), name=stem, params=params)
     else:
         paths = export_case(case, str(args.out_dir), name=stem)
     exported: Dict[str, str] = dict(paths)
@@ -479,6 +577,24 @@ def run_build(args: argparse.Namespace) -> int:
         for kind, path in paths.items():
             size_kb = Path(path).stat().st_size / 1024
             print(f"导出 {kind.upper()}：{path}（{size_kb:.1f} KB）")
+
+    if getattr(args, "html_report", False):
+        from .html_report import generate_html_report
+
+        html_path = args.out_dir / f"{stem}_report.html"
+        generate_html_report(
+            params,
+            report,
+            html_path,
+            case=case,
+            lid=lid,
+            board=board,
+            standoff_warnings=standoff_warnings,
+            title=f"CaseFit 工程验收报告 — {stem}",
+        )
+        exported["html_report"] = str(html_path)
+        if not as_json:
+            print(f"交互式 3D 报告：{html_path}")
 
     if not args.no_render:
         from .render import render_cutaway, render_preview
@@ -516,6 +632,7 @@ def run_build(args: argparse.Namespace) -> int:
                     "board": board_to_dict(board),
                     "standoff_warnings": [asdict(w) for w in standoff_warnings],
                     "report": report,
+                    "solve": solve_info,
                     "exported": exported,
                 },
                 ensure_ascii=False,

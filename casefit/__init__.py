@@ -7,12 +7,13 @@
 想看得更细就直接 from casefit.casegen import ... / from casefit.checks import ...
 """
 
-from .params import CaseParams, Overhang
+from .params import PRINT_PRESETS, CaseParams, Overhang
 from .casegen import (
     build_case,
     build_lid,
     case_volume,
     intersection_volume,
+    lid_for_print,
     needs_aperture,
     needs_notch,
     pcb_envelope,
@@ -30,13 +31,21 @@ from .checks import (
     format_report,
 )
 
-__version__ = "0.2.0"
+from .html_report import generate_html_report
+from .solver import SolveCandidate, SolveResult, auto_solve_case
+
+__version__ = "0.3.0"
 
 __all__ = [
+    "PRINT_PRESETS",
     "CaseParams",
     "Overhang",
+    "SolveCandidate",
+    "SolveResult",
+    "auto_solve_case",
     "build_case",
     "build_lid",
+    "lid_for_print",
     "needs_notch",
     "needs_aperture",
     "pcb_envelope",
@@ -52,4 +61,5 @@ __all__ = [
     "export_assembly",
     "export_case",
     "format_report",
+    "generate_html_report",
 ]
